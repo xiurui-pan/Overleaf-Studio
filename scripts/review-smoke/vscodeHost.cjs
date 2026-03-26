@@ -661,6 +661,11 @@ function getMirrorSyncMode() {
     return vscode.workspace.getConfiguration(ROOT_NAME).get('mirrorSync.mode', 'legacy');
 }
 
+function getMirrorSyncStatus() {
+    const bridge = getBridgeProvider();
+    return bridge?.getMirrorSyncStatusSnapshot ? bridge.getMirrorSyncStatusSnapshot() : undefined;
+}
+
 async function getProjectExportRootPath() {
     const bridge = getBridgeProvider();
     if (!bridge) {
@@ -1021,6 +1026,11 @@ async function invokeAction(action, payload = {}) {
             return { ready: Boolean(harness), threadCount: getReviewThreads().length };
         case 'state':
             return getState();
+        case 'mirrorSyncStatus':
+            return {
+                status: getMirrorSyncStatus(),
+                exportRoot: await getProjectExportRootPath(),
+            };
         case 'listDocs':
             return { docs: listProjectDocs() };
         case 'treeSnapshot':
@@ -1287,7 +1297,12 @@ async function invokeAction(action, payload = {}) {
             if (!bridge) {
                 throw new Error('Codex bridge provider is unavailable');
             }
-            return bridge.previewProjectMirrorSelections();
+            const preview = await bridge.previewProjectMirrorSelections();
+            return {
+                exportRoot: await getProjectExportRootPath(),
+                summary: preview?.summary,
+                items: preview?.items || [],
+            };
         }
         case 'syncProjectMirrorSelective': {
             await withQuickPickSelection(

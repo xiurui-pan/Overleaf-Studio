@@ -584,6 +584,12 @@
           ],
           "markdownDescription": "%configuration.mirrorSync.mode.markdownDescription%"
         },
+        "overleaf-workshop.mirrorSync.autoInitialize": {
+          "type": "boolean",
+          "default": true,
+          "scope": "machine",
+          "markdownDescription": "%configuration.mirrorSync.autoInitialize.markdownDescription%"
+        },
         "overleaf-workshop.formatWithLineBreak.enabled": {
           "type": "boolean",
           "default": true,

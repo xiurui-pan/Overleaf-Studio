@@ -299,6 +299,26 @@ async function waitForBrowserState(getter, predicate, description, timeoutMs = 3
     throw new Error(`Timed out waiting for browser state: ${description}\nLast state: ${JSON.stringify(lastState)}`);
 }
 
+async function waitForHostValue(getter, predicate, description, timeoutMs = 30000) {
+    const startedAt = Date.now();
+    let lastValue;
+    while (Date.now() - startedAt < timeoutMs) {
+        try {
+            lastValue = await getter();
+            if (predicate(lastValue)) {
+                return lastValue;
+            }
+        } catch (error) {
+            lastValue = {
+                error: error instanceof Error ? error.message : String(error),
+            };
+        }
+        await sleep(1000);
+    }
+
+    throw new Error(`Timed out waiting for host state: ${description}\nLast value: ${JSON.stringify(lastValue)}`);
+}
+
 function requestJson(pathname, payload) {
     return new Promise((resolve, reject) => {
         const request = http.request(
@@ -426,6 +446,12 @@ async function main() {
     let localCreatePath;
     let remoteCreateFileName;
     let remoteCreateRemotePath;
+    let renameSourceFileName;
+    let renameSourceRemotePath;
+    let renameSourcePath;
+    let renameDestFileName;
+    let renameDestRemotePath;
+    let renameDestPath;
 
     const cleanup = async () => {
         try {
@@ -438,6 +464,16 @@ async function main() {
             }
             if (remoteCreateRemotePath) {
                 await invokeHost('deleteRemoteTextFile', { remotePath: remoteCreateRemotePath }).catch(() => undefined);
+            }
+            if (renameDestPath && fs.existsSync(renameDestPath)) {
+                fs.unlinkSync(renameDestPath);
+                await sleep(1500);
+            }
+            if (renameSourceRemotePath) {
+                await invokeHost('deleteRemoteTextFile', { remotePath: renameSourceRemotePath }).catch(() => undefined);
+            }
+            if (renameDestRemotePath) {
+                await invokeHost('deleteRemoteTextFile', { remotePath: renameDestRemotePath }).catch(() => undefined);
             }
             if (exportRoot && cvPath && originalCvContent !== undefined) {
                 fs.writeFileSync(cvPath, originalCvContent, 'utf8');
@@ -464,12 +500,17 @@ async function main() {
         assertCondition(modeResult.mode === 'auto', 'Failed to switch the extension to auto sync mode');
         exportRoot = modeResult.exportRoot;
         assertCondition(exportRoot && fs.existsSync(exportRoot), 'Project mirror folder was not created');
+        const initialStatus = await invokeHost('mirrorSyncStatus');
+        assertCondition(initialStatus.status && initialStatus.status.mode === 'auto', 'Mirror sync status did not report auto mode');
+        assertCondition(initialStatus.status && initialStatus.status.hasProjectMirror, 'Mirror sync status did not report a ready project mirror');
+        assertCondition(initialStatus.status && initialStatus.status.state === 'ready', 'Mirror sync status bar did not settle into the ready state');
 
         const stamp = new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14);
         const localMarker = `% [codex-auto-sync 2026-03-26 ${stamp}] local-update`;
         const remoteMarker = `% [codex-auto-sync 2026-03-26 ${stamp}] remote-update`;
         const localCreateMarker = `% [codex-auto-sync 2026-03-26 ${stamp}] local-create`;
         const remoteCreateMarker = `% [codex-auto-sync 2026-03-26 ${stamp}] remote-create`;
+        const renameMarker = `% [codex-auto-sync 2026-03-26 ${stamp}] rename-blocked`;
         cvPath = path.join(exportRoot, cvFileName);
         originalCvContent = fs.readFileSync(cvPath, 'utf8');
         localCreateFileName = `codex-auto-local-${stamp}.tex`;
@@ -477,6 +518,12 @@ async function main() {
         localCreatePath = path.join(exportRoot, localCreateFileName);
         remoteCreateFileName = `codex-auto-remote-${stamp}.tex`;
         remoteCreateRemotePath = `/${remoteCreateFileName}`;
+        renameSourceFileName = `codex-auto-rename-src-${stamp}.tex`;
+        renameSourceRemotePath = `/${renameSourceFileName}`;
+        renameSourcePath = path.join(exportRoot, renameSourceFileName);
+        renameDestFileName = `codex-auto-rename-dst-${stamp}.tex`;
+        renameDestRemotePath = `/${renameDestFileName}`;
+        renameDestPath = path.join(exportRoot, renameDestFileName);
 
         fs.writeFileSync(cvPath, `${localMarker}\n${originalCvContent}`, 'utf8');
         await sleep(2500);
@@ -533,9 +580,14 @@ async function main() {
         fs.writeFileSync(localCreatePath, `${localCreateMarker}\n\\section{Local Auto Sync Create}\n`, 'utf8');
         await sleep(3000);
 
-        const createdRemoteTextFile = await invokeHost('readRemoteTextFile', {
-            remotePath: localCreateRemotePath,
-        });
+        const createdRemoteTextFile = await waitForHostValue(
+            () => invokeHost('readRemoteTextFile', {
+                remotePath: localCreateRemotePath,
+            }),
+            (result) => typeof result.content === 'string' && result.content.includes(localCreateMarker),
+            'auto-created local file content on Overleaf',
+            60000,
+        );
         assertCondition(
             typeof createdRemoteTextFile.content === 'string' && createdRemoteTextFile.content.includes(localCreateMarker),
             'Overleaf did not receive the content of the auto-created local text file',
@@ -597,6 +649,60 @@ async function main() {
         );
         assertCondition(!browserState.fileVisible, 'Browser file tree still showed the remote-deleted text file');
 
+        await invokeHost('writeRemoteTextFile', {
+            remotePath: renameSourceRemotePath,
+            content: `${renameMarker}\n\\section{Auto Sync Rename Source}\n`,
+        });
+        const renameMirrorFile = await invokeHost('waitForMirrorFile', {
+            remotePath: renameSourceRemotePath,
+            includes: renameMarker,
+            timeoutMs: 60000,
+            description: 'mirror file for rename source',
+        });
+        assertCondition(renameMirrorFile.content.includes(renameMarker), 'Local mirror did not receive the rename source file');
+        assertCondition(fs.existsSync(renameSourcePath), 'Rename source file was not created in the local mirror');
+        const renameSourceContent = fs.readFileSync(renameSourcePath, 'utf8');
+        fs.writeFileSync(renameDestPath, renameSourceContent, 'utf8');
+        fs.unlinkSync(renameSourcePath);
+        const renameStatus = await waitForHostValue(
+            () => invokeHost('mirrorSyncStatus'),
+            (result) => result.status && result.status.state === 'review',
+            'unsafe local rename review state',
+            60000,
+        );
+        assertCondition(renameStatus.status && renameStatus.status.state === 'review', 'Unsafe local rename should move mirror sync into review mode');
+        assertCondition(renameStatus.status && renameStatus.status.pendingReviewCount >= 1, 'Unsafe local rename did not increase the pending-review count');
+        assertCondition(
+            renameStatus.status && typeof renameStatus.status.detail === 'string' && renameStatus.status.detail.includes('Review + Sync'),
+            'Unsafe local rename did not surface a review-oriented status message',
+        );
+
+        browserState = await waitForBrowserState(
+            () => browserFileState(renameSourceFileName, true),
+            (state) => state.fileVisible && stateContains(state, renameMarker),
+            'rename source remains on Overleaf while rename is blocked',
+            60000,
+        );
+        assertCondition(stateContains(browserState, renameMarker), 'Overleaf unexpectedly lost the rename source file');
+
+        const renameBrowserState = await waitForBrowserState(
+            () => browserFileState(renameDestFileName, false),
+            (state) => !state.fileVisible,
+            'unsafe rename stays local only',
+            30000,
+        );
+        assertCondition(!renameBrowserState.fileVisible, 'Unsafe local rename should not create the destination file on Overleaf');
+
+        fs.unlinkSync(renameDestPath);
+        await invokeHost('refreshProjectMirrorFromOverleaf');
+        const restoredRenameMirrorFile = await invokeHost('waitForMirrorFile', {
+            remotePath: renameSourceRemotePath,
+            includes: renameMarker,
+            timeoutMs: 60000,
+            description: 'rename source restored after refresh',
+        });
+        assertCondition(restoredRenameMirrorFile.content.includes(renameMarker), 'Refreshing the mirror did not restore the blocked rename source file locally');
+
         const unsafeTempFileName = `codex-auto-review-${stamp}.tex`;
         const unsafePromptResult = await invokeHost('triggerUnsafeAutoSyncReviewPrompt', {
             remotePath: `/${unsafeTempFileName}`,
@@ -635,6 +741,9 @@ async function main() {
             localCreateMarker,
             remoteCreateFileName,
             remoteCreateMarker,
+            renameSourceFileName,
+            renameDestFileName,
+            renameMarker,
             unsafeReviewWarning: unsafePromptResult.warning,
             unsafeReviewAction: unsafePromptResult.actions,
             reviewThreadId: baselineThread.threadId,

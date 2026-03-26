@@ -341,6 +341,7 @@ Open any remote Overleaf `.tex` file and use **Export Project** from the editor 
 - The exported folder path is copied to the clipboard so you can hand it to Codex, Claude Code CLI, or other local tools.
 
 For command-palette workflows, the extension also provides read-only snapshot commands for the current file, selection, and whole project.
+Review Sync, Refresh Project Mirror, and Auto Sync can also auto-initialize that mirror for the current project if it does not exist yet.
 
 #### Review Before Sync
 
@@ -356,7 +357,15 @@ Both commands require review before syncing. There is no direct one-click sync p
 Use **Mirror Sync Mode...** from the command palette to switch how the exported project mirror behaves:
 
 - **Legacy review sync**: the default reviewed workflow. Mirror changes only go back to Overleaf after you confirm them in **Review + Sync All** or **Review Sync**.
-- **Auto Sync (experimental)**: safe text edits, text-file creates, and safe text-file deletes are synced automatically in both directions between Overleaf and the local mirror. Deletes that would remove a document with review threads, plus conflicts, stale files, and other unsupported cases, stay on the reviewed workflow and show a warning instead of syncing automatically.
+- **Auto Sync (experimental)**: safe text edits, text-file creates, and safe text-file deletes are synced automatically in both directions between Overleaf and the local mirror. Deletes that would remove a document with review threads, local rename/move operations, plus conflicts, stale files, and other unsupported cases, stay on the reviewed workflow and show a warning instead of syncing automatically.
+
+The status bar exposes a compact mirror-sync indicator:
+
+- `Mirror Review`: reviewed mode, or auto-sync changes waiting for Review Sync.
+- `Mirror Auto`: safe automatic syncing is active.
+- `Mirror Paused`: Auto Sync hit an error and needs attention.
+
+When the status bar shows `Mirror Review`, clicking it opens **Review Sync** directly. In other states it opens the mirror-sync mode or refresh action that best matches the current state.
 
 #### Refresh the Mirror Without Re-exporting
 

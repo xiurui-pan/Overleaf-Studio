@@ -59,7 +59,11 @@ The command palette also exposes **Mirror Sync Mode...** so you can choose how t
 - **Legacy review sync**: keep the existing reviewed workflow. Mirror changes only go back to Overleaf after you approve them in **Review + Sync All** or **Review Sync**.
 - **Auto Sync (experimental)**: automatically keeps the local mirror and Overleaf in sync for safe text edits, text-file creates, and safe text-file deletes. Deletes that would remove review-threaded documents, plus conflicts, stale files, and unsupported changes, still stay on the reviewed sync flow.
 
+The mirror can now auto-initialize itself for **Review + Sync All**, **Review Sync**, **Refresh Project Mirror**, and **Auto Sync**, so you do not need to run **Export Project** first on a fresh session.
+
 There is also a command-palette action named **Refresh Project Mirror** if you want to force a safe pull from Overleaf into the local mirror without re-exporting the whole project.
+
+A dedicated status-bar item shows whether the mirror is in reviewed mode, auto-syncing safely, waiting for manual review, or paused by an error.
 
 While browsing sync chunks, a larger live diff preview opens beside the picker so you can inspect the exact change before you approve it.
 For more details, see [docs/wiki.md](./docs/wiki.md#review-panel-and-comments) and [docs/wiki.md](./docs/wiki.md#ai-bridge-and-reviewed-mirror-sync).

@@ -78,6 +78,7 @@
     "configuration.invisibleMode.chatMessageRefreshInterval.markdownDescription": "The interval (in seconds) to refresh the chat messages in invisible mode.",
     "configuration.invisibleMode.inactiveTimeout.markdownDescription": "The timeout (in seconds) to mark a online Collaborator as inactivate in invisible mode.",
     "configuration.mirrorSync.mode.markdownDescription": "Choose whether the exported project mirror stays on the existing reviewed sync flow (`legacy`) or automatically syncs with Overleaf when it is safe (`auto`).",
+    "configuration.mirrorSync.autoInitialize.markdownDescription": "Automatically prepare or reconnect the local project mirror when Review Sync, Refresh Project Mirror, or Auto Sync needs it, so you do not have to run Export Project first.",
     "configuration.formatWithLineBreak.enabled.markdownDescription": "Enable line breaks when formatting.",
 
     "views.overleaf-workshop.projectManager.name": "Hosts",

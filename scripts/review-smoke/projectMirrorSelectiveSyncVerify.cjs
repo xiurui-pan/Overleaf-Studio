@@ -430,9 +430,9 @@ async function main() {
     try {
         await waitForHostReady();
 
-        const exportResult = await invokeHost('copyProjectSnapshotPath');
-        exportRoot = exportResult.exportRoot || exportResult.clipboard;
-        assertCondition(exportRoot && fs.existsSync(exportRoot), 'Project export folder was not created');
+        const previewBootstrap = await invokeHost('previewProjectMirrorSync');
+        exportRoot = previewBootstrap.exportRoot;
+        assertCondition(exportRoot && fs.existsSync(exportRoot), 'Project mirror folder was not auto-initialized for selective sync');
 
         const stamp = new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14);
         tempFileName = `codex-selective-${stamp}.tex`;

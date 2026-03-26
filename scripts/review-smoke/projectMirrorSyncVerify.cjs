@@ -437,11 +437,11 @@ async function main() {
     try {
         await waitForHostReady();
 
-        const exportResult = await invokeHost('copyProjectSnapshotPath');
-        exportRoot = exportResult.exportRoot || exportResult.clipboard;
-        assertCondition(exportRoot && fs.existsSync(exportRoot), 'Project export folder was not created');
+        const previewResult = await invokeHost('previewProjectMirrorSync');
+        exportRoot = previewResult.exportRoot;
+        assertCondition(exportRoot && fs.existsSync(exportRoot), 'Project mirror folder was not auto-initialized for reviewed sync');
         const manifestPath = path.join(exportRoot, '.overleaf-workshop-sync.json');
-        assertCondition(fs.existsSync(manifestPath), 'Sync manifest was not written during export');
+        assertCondition(fs.existsSync(manifestPath), 'Sync manifest was not written during automatic mirror initialization');
 
         const stamp = new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14);
         tempFileName = `codex-sync-${stamp}.tex`;
