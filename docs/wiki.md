@@ -356,7 +356,7 @@ Both commands require review before syncing. There is no direct one-click sync p
 Use **Mirror Sync Mode...** from the command palette to switch how the exported project mirror behaves:
 
 - **Legacy review sync**: the default reviewed workflow. Mirror changes only go back to Overleaf after you confirm them in **Review + Sync All** or **Review Sync**.
-- **Auto Sync (experimental)**: safe in-place edits on existing text documents are synced automatically in both directions between Overleaf and the local mirror. New files, deletions, conflicts, stale files, and other unsupported cases stay on the reviewed workflow and show a warning instead of syncing automatically.
+- **Auto Sync (experimental)**: safe text edits, text-file creates, and safe text-file deletes are synced automatically in both directions between Overleaf and the local mirror. Deletes that would remove a document with review threads, plus conflicts, stale files, and other unsupported cases, stay on the reviewed workflow and show a warning instead of syncing automatically.
 
 #### Refresh the Mirror Without Re-exporting
 
@@ -374,7 +374,7 @@ While the review picker is open, the active chunk opens a larger diff preview be
 - The side-by-side diff preview updates as you move between items.
 - Existing text documents are synced through character-level updates so review highlights and quoted ranges are less likely to break.
 
-Text file creation and deletion are supported by the reviewed sync flow. Binary file uploads are still out of scope for mirror sync.
+Text file creation and deletion are supported by the reviewed sync flow, and safe text-file creates/deletes can also flow through Auto Sync. Binary file uploads are still out of scope for mirror sync.
 
 ### Local Replica (Source Control)
 > [!WARNING]

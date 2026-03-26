@@ -1155,15 +1155,14 @@ async function invokeAction(action, payload = {}) {
                     },
                     plan: {
                         updates: [],
-                        creates: [{
-                            remotePath: warningPath,
-                            content: new TextEncoder().encode(payload.content || '% simulated unsafe auto-sync change\n'),
-                            hash: 'simulated-create-hash',
-                        }],
+                        creates: [],
                         deletes: [],
                         alreadyCurrent: [],
                         conflicts: [],
-                        unsupported: [],
+                        unsupported: [{
+                            remotePath: warningPath,
+                            reason: payload.reason || 'simulated unsupported auto-sync change',
+                        }],
                         stale: [],
                         unchangedCount: 0,
                     },
@@ -1210,18 +1209,26 @@ async function invokeAction(action, payload = {}) {
                 throw new Error('remotePath is required');
             }
             const uri = harness.vfs.pathToUri(...remotePath.split('/').filter(Boolean));
+            const encoded = new TextEncoder().encode(payload.content || '');
             let exists = true;
             try {
                 await vscode.workspace.fs.stat(uri);
             } catch {
                 exists = false;
             }
-            await harness.vfs.writeFile(
-                uri,
-                new TextEncoder().encode(payload.content || ''),
-                !exists,
-                true,
-            );
+            if (!exists) {
+                const segments = remotePath.split('/').filter(Boolean);
+                if (segments.length > 1) {
+                    await vscode.workspace.fs.createDirectory(harness.vfs.pathToUri(...segments.slice(0, -1)));
+                }
+                await harness.vfs.writeFile(uri, new Uint8Array(), true, false);
+                await harness.vfs.openFile(uri);
+                if (encoded.length > 0) {
+                    await harness.vfs.writeFile(uri, encoded, false, true);
+                }
+            } else {
+                await harness.vfs.writeFile(uri, encoded, false, true);
+            }
             await sleep(500);
             return {
                 docs: listProjectDocs(),
@@ -1239,6 +1246,18 @@ async function invokeAction(action, payload = {}) {
             await sleep(500);
             return {
                 docs: listProjectDocs(),
+            };
+        }
+        case 'readRemoteTextFile': {
+            const remotePath = payload.remotePath;
+            if (!remotePath) {
+                throw new Error('remotePath is required');
+            }
+            const content = await harness.vfs.openFile(
+                harness.vfs.pathToUri(...remotePath.split('/').filter(Boolean)),
+            );
+            return {
+                content: new TextDecoder().decode(content),
             };
         }
         case 'refreshProjectMirrorFromOverleaf': {

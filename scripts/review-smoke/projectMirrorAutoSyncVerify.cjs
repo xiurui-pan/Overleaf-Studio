@@ -63,6 +63,13 @@ function jsQuoted(value) {
     return `"${encoded}"`;
 }
 
+function stateContains(state, marker) {
+    return Boolean(
+        (typeof state.bodyText === 'string' && state.bodyText.includes(marker)) ||
+        (typeof state.editorText === 'string' && state.editorText.includes(marker))
+    );
+}
+
 function parseSnapshotPath(output) {
     const match = output.match(/\[Snapshot\]\(([^)]+)\)/);
     assertCondition(match, `Failed to parse snapshot path from output:\n${output}`);
@@ -257,8 +264,24 @@ function browserFileState(fileName, openFile = true) {
             await page.waitForTimeout(1200);
         }
 
+        const editorText = await page.evaluate(() => {
+            const cmLines = Array.from(document.querySelectorAll('.cm-line'))
+                .map((node) => node.textContent || '');
+            if (cmLines.length > 0) {
+                return cmLines.join('\n');
+            }
+
+            const aceLines = Array.from(document.querySelectorAll('.ace_line'))
+                .map((node) => node.textContent || '');
+            if (aceLines.length > 0) {
+                return aceLines.join('\n');
+            }
+
+            const textarea = document.querySelector('textarea');
+            return textarea && 'value' in textarea ? textarea.value || '' : '';
+        });
         const bodyText = await page.evaluate(() => document.body.innerText);
-        return { fileVisible: visibleCount > 0, clicked, bodyText };
+        return { fileVisible: visibleCount > 0, clicked, bodyText, editorText };
     `);
 }
 
@@ -398,9 +421,24 @@ async function main() {
     const cvRemotePath = '/CV.tex';
     const cvFileName = 'CV.tex';
     let cvPath;
+    let localCreateFileName;
+    let localCreateRemotePath;
+    let localCreatePath;
+    let remoteCreateFileName;
+    let remoteCreateRemotePath;
 
     const cleanup = async () => {
         try {
+            if (localCreatePath && fs.existsSync(localCreatePath)) {
+                fs.unlinkSync(localCreatePath);
+                await sleep(2500);
+            }
+            if (localCreateRemotePath) {
+                await invokeHost('deleteRemoteTextFile', { remotePath: localCreateRemotePath }).catch(() => undefined);
+            }
+            if (remoteCreateRemotePath) {
+                await invokeHost('deleteRemoteTextFile', { remotePath: remoteCreateRemotePath }).catch(() => undefined);
+            }
             if (exportRoot && cvPath && originalCvContent !== undefined) {
                 fs.writeFileSync(cvPath, originalCvContent, 'utf8');
                 await sleep(3000);
@@ -430,19 +468,26 @@ async function main() {
         const stamp = new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14);
         const localMarker = `% [codex-auto-sync 2026-03-26 ${stamp}] local-update`;
         const remoteMarker = `% [codex-auto-sync 2026-03-26 ${stamp}] remote-update`;
+        const localCreateMarker = `% [codex-auto-sync 2026-03-26 ${stamp}] local-create`;
+        const remoteCreateMarker = `% [codex-auto-sync 2026-03-26 ${stamp}] remote-create`;
         cvPath = path.join(exportRoot, cvFileName);
         originalCvContent = fs.readFileSync(cvPath, 'utf8');
+        localCreateFileName = `codex-auto-local-${stamp}.tex`;
+        localCreateRemotePath = `/${localCreateFileName}`;
+        localCreatePath = path.join(exportRoot, localCreateFileName);
+        remoteCreateFileName = `codex-auto-remote-${stamp}.tex`;
+        remoteCreateRemotePath = `/${remoteCreateFileName}`;
 
         fs.writeFileSync(cvPath, `${localMarker}\n${originalCvContent}`, 'utf8');
         await sleep(2500);
 
         let browserState = await waitForBrowserState(
             () => browserFileState(cvFileName, true),
-            (state) => state.fileVisible && state.bodyText.includes(localMarker),
+            (state) => state.fileVisible && stateContains(state, localMarker),
             'auto sync update in browser',
             60000,
         );
-        assertCondition(browserState.bodyText.includes(localMarker), 'Browser editor did not show the auto-synced local file update');
+        assertCondition(stateContains(browserState, localMarker), 'Browser editor did not show the auto-synced local file update');
 
         baselineThread = (await invokeHost('baseline')).thread;
         assertCondition(baselineThread && baselineThread.docPath === '/CV.tex', 'Failed to resolve the baseline review thread');
@@ -479,15 +524,82 @@ async function main() {
 
         browserState = await waitForBrowserState(
             () => browserFileState(cvFileName, true),
-            (state) => state.fileVisible && state.bodyText.includes(remoteMarker) && !state.bodyText.includes(localMarker),
+            (state) => state.fileVisible && stateContains(state, remoteMarker) && !stateContains(state, localMarker),
             'remote update reflected in browser and local mirror',
             60000,
         );
-        assertCondition(browserState.bodyText.includes(remoteMarker), 'Browser editor did not show the remote update after auto refresh');
+        assertCondition(stateContains(browserState, remoteMarker), 'Browser editor did not show the remote update after auto refresh');
+
+        fs.writeFileSync(localCreatePath, `${localCreateMarker}\n\\section{Local Auto Sync Create}\n`, 'utf8');
+        await sleep(3000);
+
+        const createdRemoteTextFile = await invokeHost('readRemoteTextFile', {
+            remotePath: localCreateRemotePath,
+        });
+        assertCondition(
+            typeof createdRemoteTextFile.content === 'string' && createdRemoteTextFile.content.includes(localCreateMarker),
+            'Overleaf did not receive the content of the auto-created local text file',
+        );
+
+        browserState = await waitForBrowserState(
+            () => browserFileState(localCreateFileName, true),
+            (state) => state.fileVisible && stateContains(state, localCreateMarker),
+            'local text file creation auto sync',
+            60000,
+        );
+        assertCondition(stateContains(browserState, localCreateMarker), 'Browser editor did not show the auto-synced local file creation');
+
+        fs.unlinkSync(localCreatePath);
+        await sleep(3000);
+
+        browserState = await waitForBrowserState(
+            () => browserFileState(localCreateFileName, false),
+            (state) => !state.fileVisible,
+            'local text file deletion auto sync',
+            60000,
+        );
+        assertCondition(!browserState.fileVisible, 'Browser file tree still showed the locally deleted text file');
+
+        await invokeHost('writeRemoteTextFile', {
+            remotePath: remoteCreateRemotePath,
+            content: `${remoteCreateMarker}\n\\section{Remote Auto Sync Create}\n`,
+        });
+        const remoteCreateMirrorFile = await invokeHost('waitForMirrorFile', {
+            remotePath: remoteCreateRemotePath,
+            includes: remoteCreateMarker,
+            timeoutMs: 60000,
+            description: 'mirror file remote create auto refresh',
+        });
+        assertCondition(remoteCreateMirrorFile.content.includes(remoteCreateMarker), 'Local mirror did not receive the remote-created text file');
+
+        browserState = await waitForBrowserState(
+            () => browserFileState(remoteCreateFileName, true),
+            (state) => state.fileVisible && stateContains(state, remoteCreateMarker),
+            'remote text file creation reflected in browser and mirror',
+            60000,
+        );
+        assertCondition(stateContains(browserState, remoteCreateMarker), 'Browser editor did not show the remote-created text file');
+
+        await invokeHost('deleteRemoteTextFile', { remotePath: remoteCreateRemotePath });
+        const deletedRemoteCreateMirrorFile = await invokeHost('waitForMirrorFile', {
+            remotePath: remoteCreateRemotePath,
+            exists: false,
+            timeoutMs: 60000,
+            description: 'mirror file remote delete auto refresh',
+        });
+        assertCondition(deletedRemoteCreateMirrorFile.exists === false, 'Local mirror still contained the remote-deleted text file');
+
+        browserState = await waitForBrowserState(
+            () => browserFileState(remoteCreateFileName, false),
+            (state) => !state.fileVisible,
+            'remote text file deletion reflected in browser and mirror',
+            60000,
+        );
+        assertCondition(!browserState.fileVisible, 'Browser file tree still showed the remote-deleted text file');
 
         const unsafeTempFileName = `codex-auto-review-${stamp}.tex`;
         const unsafePromptResult = await invokeHost('triggerUnsafeAutoSyncReviewPrompt', {
-            relativePath: unsafeTempFileName,
+            remotePath: `/${unsafeTempFileName}`,
             content: `% [codex-auto-sync 2026-03-26 ${stamp}] unsafe-new-file\n`,
             warningIncludes: 'Review + Sync',
             warningAction: 'Review Sync',
@@ -519,6 +631,10 @@ async function main() {
             debugFile: cvRemotePath,
             localMarker,
             remoteMarker,
+            localCreateFileName,
+            localCreateMarker,
+            remoteCreateFileName,
+            remoteCreateMarker,
             unsafeReviewWarning: unsafePromptResult.warning,
             unsafeReviewAction: unsafePromptResult.actions,
             reviewThreadId: baselineThread.threadId,

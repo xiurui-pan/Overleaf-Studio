@@ -158,6 +158,11 @@ type PrepareProjectSyncOptions = {
     progressTitle?: string,
 };
 
+type AutoSyncPushPlan = {
+    autoPlan: ProjectSyncPlan,
+    blockedPlan: Pick<ProjectSyncPlan, 'creates' | 'deletes' | 'conflicts' | 'unsupported' | 'stale'>,
+};
+
 type RemoteMirrorWrite = {
     remotePath: string,
     content: Uint8Array,
@@ -405,6 +410,55 @@ export class CodexBridgeProvider {
             this.getSyncManifestMessage(plan),
         ].filter(Boolean);
         return blockedParts.length > 0 ? blockedParts.join(', ') : undefined;
+    }
+
+    private async getReviewProtectedDeletes(deletions: SyncManifestEntry[]) {
+        if (deletions.length === 0) {
+            return [];
+        }
+
+        const reviewData = await this.vfs.getAllDocumentReviews().catch(() => undefined);
+        if (!reviewData) {
+            return [];
+        }
+
+        const protectedPaths = new Set<string>();
+        for (const deletion of deletions) {
+            try {
+                const resolved = await this.vfs._resolveUri(this.remotePathToUri(deletion.remotePath));
+                const docId = resolved.fileType === 'doc' ? resolved.fileEntity?._id : undefined;
+                if (!docId) {
+                    continue;
+                }
+                if ((reviewData.ranges[docId]?.comments?.length || 0) > 0) {
+                    protectedPaths.add(deletion.remotePath);
+                }
+            } catch {
+                // Ignore missing entities; the normal plan reconciliation will handle them on the next cycle.
+            }
+        }
+
+        return deletions.filter((deletion) => protectedPaths.has(deletion.remotePath));
+    }
+
+    private async buildAutoSyncPushPlan(plan: ProjectSyncPlan): Promise<AutoSyncPushPlan> {
+        const reviewProtectedDeletes = await this.getReviewProtectedDeletes(plan.deletes);
+        const blockedDeletePaths = new Set(reviewProtectedDeletes.map((deletion) => deletion.remotePath));
+
+        return {
+            autoPlan: {
+                ...plan,
+                creates: plan.creates,
+                deletes: plan.deletes.filter((deletion) => !blockedDeletePaths.has(deletion.remotePath)),
+            },
+            blockedPlan: {
+                creates: [],
+                deletes: reviewProtectedDeletes,
+                conflicts: plan.conflicts,
+                unsupported: plan.unsupported,
+                stale: plan.stale,
+            },
+        };
     }
 
     private queueMirrorSyncModeRefresh(showMessage: boolean) {
@@ -1865,13 +1919,9 @@ export class CodexBridgeProvider {
         }
 
         const {exportRoot, manifest, plan} = prepared;
-        const autoPlan: ProjectSyncPlan = {
-            ...plan,
-            creates: [],
-            deletes: [],
-        };
-        const actionableCount = autoPlan.updates.length;
-        const blockedMessage = this.getAutoSyncBlockedMessage(plan);
+        const {autoPlan, blockedPlan} = await this.buildAutoSyncPushPlan(plan);
+        const actionableCount = autoPlan.updates.length + autoPlan.creates.length + autoPlan.deletes.length;
+        const blockedMessage = this.getAutoSyncBlockedMessage(blockedPlan);
         this.logAutoSyncDebug(`pushMirrorToOverleaf plan actionable=${actionableCount} blocked=${blockedMessage || 'none'}`);
         if (actionableCount === 0) {
             if (blockedMessage) {

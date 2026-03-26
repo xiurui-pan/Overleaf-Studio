@@ -57,7 +57,7 @@ When you open a remote Overleaf `.tex` file, the editor toolbar exposes three pr
 The command palette also exposes **Mirror Sync Mode...** so you can choose how that mirror behaves:
 
 - **Legacy review sync**: keep the existing reviewed workflow. Mirror changes only go back to Overleaf after you approve them in **Review + Sync All** or **Review Sync**.
-- **Auto Sync (experimental)**: automatically keep the existing local mirror in step with safe in-place text edits from both sides. New files, deletes, conflicts, and other non-safe cases still stay on the reviewed sync flow.
+- **Auto Sync (experimental)**: automatically keeps the local mirror and Overleaf in sync for safe text edits, text-file creates, and safe text-file deletes. Deletes that would remove review-threaded documents, plus conflicts, stale files, and unsupported changes, still stay on the reviewed sync flow.
 
 There is also a command-palette action named **Refresh Project Mirror** if you want to force a safe pull from Overleaf into the local mirror without re-exporting the whole project.
 

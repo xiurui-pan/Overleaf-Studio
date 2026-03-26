@@ -548,6 +548,7 @@ export class VirtualFileSystem extends vscode.Disposable {
                 const res = await this.socket.joinDoc(fileEntity._id);
                 const content = res.docLines.join('\n');
                 doc.version = res.version;
+                doc.lastVersion = res.version;
                 doc.remoteCache = content;
                 doc.localCache  = content;
                 EventBus.fire('fileWillOpenEvent', {uri});
@@ -608,9 +609,12 @@ export class VirtualFileSystem extends vscode.Disposable {
             if (res._type === 'doc' && content.length === 0) {
                 const doc = res as DocumentEntity;
                 doc.version = doc.version ?? 0;
-                doc.lastVersion = doc.lastVersion ?? 0;
-                doc.remoteCache = doc.remoteCache ?? '';
-                doc.localCache = doc.localCache ?? '';
+                doc.lastVersion = doc.lastVersion ?? doc.version;
+                // Force the first open/write path to join the new document socket before
+                // we compute OT updates, otherwise freshly created docs can stay on a
+                // synthetic blank cache and lose the initial content push.
+                doc.remoteCache = undefined;
+                doc.localCache = undefined;
             }
             this.insertEntity(parentFolder, res._type, res);
             this.notify([
