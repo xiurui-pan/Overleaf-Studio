@@ -439,6 +439,21 @@
       {
         "command": "overleaf-workshop.collaboration.copyProjectSnapshotPath",
         "title": "%commands.collaboration.copyProjectSnapshotPath.title%",
+        "icon": "$(cloud-download)",
+        "enablement": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
+        "category": "%extension.displayName%"
+      },
+      {
+        "command": "overleaf-workshop.collaboration.syncProjectMirror",
+        "title": "%commands.collaboration.syncProjectMirror.title%",
+        "icon": "$(sync)",
+        "enablement": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
+        "category": "%extension.displayName%"
+      },
+      {
+        "command": "overleaf-workshop.collaboration.reviewProjectMirrorSync",
+        "title": "%commands.collaboration.reviewProjectMirrorSync.title%",
+        "icon": "$(list-selection)",
         "enablement": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
         "category": "%extension.displayName%"
       }
@@ -658,6 +673,16 @@
           "command": "overleaf-workshop.collaboration.copyProjectSnapshotPath",
           "when": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
           "group": "navigation@3"
+        },
+        {
+          "command": "overleaf-workshop.collaboration.syncProjectMirror",
+          "when": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
+          "group": "navigation@4"
+        },
+        {
+          "command": "overleaf-workshop.collaboration.reviewProjectMirrorSync",
+          "when": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
+          "group": "navigation@5"
         }
       ],
       "view/item/context": [

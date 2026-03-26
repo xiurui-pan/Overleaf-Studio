@@ -139,11 +139,11 @@ However, due to the [limitation of the virtual workspace](https://github.com/mic
 #### Open Project Locally
 
 > [!NOTE]
-> The Overleaf features are not completely enabled in a local folder. Specifically, the [compile](#compile-project), [PDF preview](#preview-document), [intellisense](#intellisense) and [project history](#history-of-changes) features are disabled by default.
+> The Overleaf features are not completely enabled in a local folder. Specifically, the [compile](#compile-the-project), [PDF preview](#preview-document), [intellisense](#intellisense) and [project history](#project-history-view) features are disabled by default.
 > 
 > Currently, there is no way to enable these features in a local folder, especially considering people would like to use the LaTeX Workshop extension in a local folder. If you are in demand of these features, please consider to create a discussion in the [GitHub Discussions](https://github.com/overleaf-workshop/Overleaf-Workshop/discussions)
 
-The "Open Project Locally" feature is provided via a [local replica](#local-replica). The local replica is a folder on your local machine with a `.overleaf` folder presence, which is kept in sync with the project on the Overleaf server.
+The "Open Project Locally" feature is provided via a [local replica](#local-replica-source-control). The local replica is a folder on your local machine with a `.overleaf` folder presence, which is kept in sync with the project on the Overleaf server.
 
 Please follow the steps below to setup a local replica and open the project locally:
 1. Right click on the project and select `Open Project Locally...` in the context menu. A dialog will pop up to ask you to select a folder to create the local replica, if you have not created one before.
@@ -278,6 +278,26 @@ The chat view is located at the primary sidebar of the VS Code window by default
 
 You can also click the "dialog"-like button to reply to a message. The detailed usage is elaborated in [Advance Chat Message](#advance-chat-message).
 
+#### Review Panel and Comments
+
+The review view is located in the Explorer sidebar and mirrors Overleaf review threads in a native VS Code tree:
+
+- Threads are grouped as `file -> Open / Resolved -> thread -> messages`.
+- The currently active `.tex` file is expanded automatically, while unrelated files stay collapsed.
+- Resolved threads stay under a separate `Resolved` bucket, which is collapsed by default.
+
+The review panel and editor decorations stay linked in both directions:
+
+- Clicking a thread or message in the review view opens the document and selects the quoted text range.
+- Clicking an unresolved highlighted range in the editor reveals the matching thread in the review panel.
+- The gutter icon and text highlight remain visible in the editor so you can see exactly where each thread belongs.
+
+Comment actions are available directly from VS Code:
+
+- Select text in an Overleaf document and use **"Overleaf: Add Comment"** from the editor context menu.
+- Reply, resolve, reopen, edit, delete a message, or delete a resolved thread from the review tree context menu.
+- Use **"Focus on Review View"** from the Command Palette to jump to the panel quickly.
+
 #### Project History View
 
 The project history view is located at the primary sidebar of the VS Code window by default. You can view the history of changes of specific file when you open it in the editor. You can also click the "Clear Selection" button on the history view title bar to view the history of the whole project.
@@ -307,6 +327,39 @@ To enhance the experience of collaboration via chat, we propose the following ad
 - **Reply Thread**: You can cite a message in the chat view by clicking the "dialog"-like button under each message, or click the user name to cite the user. The cite format would be like `@[[xxx#<user-id-length-24>]]`, where the user id is automatically completed when cite.
 
 ![screenshot-advance-chat](assets/screenshot-advance-chat.png)
+
+### AI Bridge and Reviewed Mirror Sync
+
+Overleaf Workshop can export the current project to a stable local mirror folder for AI tools and CLI workflows, then sync reviewed changes back to Overleaf.
+
+#### Export the Project Mirror
+
+Open any remote Overleaf `.tex` file and use **Export Project** from the editor toolbar.
+
+- The export writes the original project files to a project-specific folder under the extension storage.
+- The same project reuses the same export folder on later sessions; exporting again refreshes that mirror in place.
+- The exported folder path is copied to the clipboard so you can hand it to Codex, Claude Code CLI, or other local tools.
+
+For command-palette workflows, the extension also provides read-only snapshot commands for the current file, selection, and whole project.
+
+#### Review Before Sync
+
+There are two sync commands on the editor toolbar for remote Overleaf files:
+
+- **Review + Sync All**: opens the review picker with every detected change preselected.
+- **Review Sync**: opens the same picker with nothing preselected, so you approve only the chunks you want.
+
+Both commands require review before syncing. There is no direct one-click sync path that skips the review picker.
+
+#### Live Diff Preview
+
+While the review picker is open, the active chunk opens a larger diff preview beside the picker.
+
+- The picker remains compact and is used only for selecting chunks.
+- The side-by-side diff preview updates as you move between items.
+- Existing text documents are synced through character-level updates so review highlights and quoted ranges are less likely to break.
+
+Text file creation and deletion are supported by the reviewed sync flow. Binary file uploads are still out of scope for mirror sync.
 
 ### Local Replica (Source Control)
 > [!WARNING]
@@ -370,7 +423,10 @@ The available commands and default shortcuts can be found in the command palette
 - **"Configure Source Control"**: This command is used to configure the source control provider for the project.
 - **Jump to PDF**: Press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>J</kbd> with the cursor in the document editor to jump to the corresponding position in the PDF.
 - **"Focus on Overleaf Chat"**, **"Focus on Overleaf History"**, **"Focus on Hosts View"**: These commands are used to focus on the corresponding views via keyboards without using mouse.
+- **"Focus on Review View"**: This command focuses the native review panel in the Explorer sidebar.
+- **"Overleaf: Add Comment"**: This command creates a review thread from the current text selection.
 - **"Jump to Collaborator"**: This command is used to move the cursor to the exact position of one of the collaborators.
+- **"Export Project"**, **"Review + Sync All"**, **"Review Sync"**: These commands drive the local mirror workflow for AI-assisted review and selective sync back to Overleaf.
 - **"Set Compiler"**: This command is used to change the compiler of the current project.
 - **"Set Root Document"**: This command is used to change the root document to be compiled of the current project.
 
@@ -414,7 +470,7 @@ P.S. The compile is also automatically triggered when you save a `.tex` file. Th
 
 **A2**: Due to the [limitation of the virtual workspace](https://github.com/microsoft/vscode/wiki/Virtual-Workspaces#signal-whether-your-extension-can-handle-virtual-workspaces), most of the existing VS Code extensions does not work in the virtual workspace. In this case, you can choose to [open the project locally](#open-project-locally) as a workaround.
 
-Please notice that not all Overleaf features enabled in a local folder. More specifically, the [compile](#compile-project), [PDF preview](#preview-document), [intellisense](#intellisense) and [project history](#history-of-changes) features are disabled by default. You need to refer to [LaTeX Workshop Extension](https://github.com/James-Yu/LaTeX-Workshop) as a complement.
+Please notice that not all Overleaf features enabled in a local folder. More specifically, the [compile](#compile-the-project), [PDF preview](#preview-document), [intellisense](#intellisense) and [project history](#project-history-view) features are disabled by default. You need to refer to [LaTeX Workshop Extension](https://github.com/James-Yu/LaTeX-Workshop) as a complement.
 
 
 #### Q3: Why the extension loses connection to the server frequently or loading indefinitely?

@@ -117,20 +117,40 @@ function runPwcli(args) {
 }
 
 function runBrowserCode(source) {
-    const scriptPath = writeTempFile('tmp-browser-code.js', source);
-    return runPowerShellFile(pwcliRunCodePath, ['-Session', browserSession, '-ScriptPath', scriptPath]);
+    const normalized = source.replace(/\r?\n\s*/g, ' ').trim();
+    const result = spawnSync(
+        'npx',
+        ['--yes', '--package', '@playwright/cli', 'playwright-cli', '--session', browserSession, 'run-code', normalized],
+        {
+            cwd: repoRoot,
+            encoding: 'utf8',
+            maxBuffer: 20 * 1024 * 1024,
+        },
+    );
+    if (result.error) {
+        throw result.error;
+    }
+    const combined = `${result.stdout || ''}${result.stderr || ''}`;
+    if (result.status !== 0) {
+        throw new Error(`Command failed (run-code):\n${combined}`);
+    }
+    return combined;
+}
+
+function parseRunCodeResult(output) {
+    const match = output.match(/### Result\r?\n([\s\S]*?)(?:\r?\n### |\s*$)/);
+    assertCondition(match, `Failed to parse Playwright result from output:\n${output}`);
+    return JSON.parse(match[1].trim());
 }
 
 function runBrowserJson(body) {
-    const output = runBrowserCode(`async (page) => { ${body} }`);
-    const match = output.match(/Error: ([\s\S]+)$/);
-    assertCondition(match, `Failed to parse JSON payload from browser output:\n${output}`);
-    return JSON.parse(match[1]);
+    const output = runBrowserCode(`async function(page) { ${body} }`);
+    return parseRunCodeResult(output);
 }
 
 function browserResetToReviewPanel() {
     runBrowserCode(
-        `async (page) => {
+        `async function(page) {
             await page.goto(${jsQuoted(projectUrl)});
             await page.waitForLoadState(${jsQuoted('domcontentloaded')});
             await page.waitForTimeout(1500);
@@ -271,11 +291,9 @@ async function waitForBrowserSnapshot(prepare, predicate, description, timeoutMs
 
 function browserGetCookieHeader() {
     const output = runBrowserCode(
-        "async (page) => { const header = (await page.context().cookies()).filter((cookie) => cookie.domain.includes('overleaf.com')).map((cookie) => cookie.name + '=' + cookie.value).join('; '); throw new Error(JSON.stringify({ cookieHeader: header, title: await page.title(), url: page.url() })); }",
+        "async function(page) { const header = (await page.context().cookies()).filter((cookie) => cookie.domain.includes('overleaf.com')).map((cookie) => cookie.name + '=' + cookie.value).join('; '); return { cookieHeader: header, title: await page.title(), url: page.url() }; }",
     );
-    const match = output.match(/Error: ([\s\S]+)$/);
-    assertCondition(match, `Failed to extract cookies from browser output:\n${output}`);
-    return JSON.parse(match[1]);
+    return parseRunCodeResult(output);
 }
 
 function requestJson(pathname, payload) {

@@ -59,6 +59,8 @@
     "commands.collaboration.deleteResolvedReviewThread.title": "Delete Resolved Review Thread",
     "commands.collaboration.copyFileSnapshotPath.title": "Copy Snapshot",
     "commands.collaboration.copyProjectSnapshotPath.title": "Export Project",
+    "commands.collaboration.syncProjectMirror.title": "Review + Sync All",
+    "commands.collaboration.reviewProjectMirrorSync.title": "Review Sync",
     "commands.collaboration.copySelectionSnapshotPath.title": "Copy Selection Snapshot",
     "commands.collaboration.addFileSnapshotToCodex.title": "Add Snapshot to Codex",
     "commands.collaboration.addProjectSnapshotToCodex.title": "Add Project to Codex",

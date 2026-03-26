@@ -657,6 +657,16 @@ function getBridgeProvider() {
     return harness.vfs.clientManagerItem?.manager?.codexBridge;
 }
 
+async function getProjectExportRootPath() {
+    const bridge = getBridgeProvider();
+    if (!bridge) {
+        throw new Error('Codex bridge provider is unavailable');
+    }
+
+    const exportRoot = await bridge.getProjectExportRoot();
+    return exportRoot.fsPath;
+}
+
 async function withPromptResponse(response, callback) {
     const reviewPanel = getReviewPanel();
     const original = reviewPanel.promptForComment;
@@ -677,6 +687,139 @@ async function withWarningConfirmation(callback) {
         return await callback();
     } finally {
         vscode.window.showWarningMessage = original;
+    }
+}
+
+async function withWarningSelection(targetLabel, callback) {
+    const original = vscode.window.showWarningMessage;
+    const replacement = async (_message, ...args) => {
+        const items = args.filter((item) => typeof item === 'string' || (item && typeof item.title === 'string'));
+        const selected = items.find((item) => typeof item === 'string' ? item === targetLabel : item.title === targetLabel);
+        return selected || items[0];
+    };
+
+    try {
+        vscode.window.showWarningMessage = replacement;
+        return await callback();
+    } finally {
+        vscode.window.showWarningMessage = original;
+    }
+}
+
+function itemMatchesQuickPickMatcher(item, matcher) {
+    if (matcher.labelIncludes && !(item.label || '').includes(matcher.labelIncludes)) {
+        return false;
+    }
+    if (matcher.descriptionIncludes && !(item.description || '').includes(matcher.descriptionIncludes)) {
+        return false;
+    }
+    if (matcher.detailIncludes && !(item.detail || '').includes(matcher.detailIncludes)) {
+        return false;
+    }
+    if (matcher.kind && item.target?.kind !== matcher.kind) {
+        return false;
+    }
+    return true;
+}
+
+async function withQuickPickSelection(matchers, callback, options = {}) {
+    const originalShowQuickPick = vscode.window.showQuickPick;
+    const originalCreateQuickPick = vscode.window.createQuickPick;
+    let invoked = false;
+    const resolveSelections = async (items) => {
+        const resolvedItems = await Promise.resolve(items);
+        if (!Array.isArray(matchers) || matchers.length === 0) {
+            return resolvedItems.filter((item) => item.target);
+        }
+        return resolvedItems.filter((item) => item.target && matchers.some((matcher) => itemMatchesQuickPickMatcher(item, matcher)));
+    };
+
+    const showQuickPickReplacement = async (items, _options) => {
+        invoked = true;
+        return resolveSelections(items);
+    };
+
+    const createQuickPickReplacement = () => {
+        invoked = true;
+        const activeHandlers = [];
+        const acceptHandlers = [];
+        const hideHandlers = [];
+        let hidden = false;
+
+        const createDisposable = (handlers, handler) => ({
+            dispose() {
+                const index = handlers.indexOf(handler);
+                if (index >= 0) {
+                    handlers.splice(index, 1);
+                }
+            },
+        });
+
+        const quickPick = {
+            items: [],
+            selectedItems: [],
+            activeItems: [],
+            canSelectMany: false,
+            title: undefined,
+            placeholder: undefined,
+            ignoreFocusOut: false,
+            matchOnDescription: false,
+            matchOnDetail: false,
+            onDidChangeActive(handler) {
+                activeHandlers.push(handler);
+                return createDisposable(activeHandlers, handler);
+            },
+            onDidAccept(handler) {
+                acceptHandlers.push(handler);
+                return createDisposable(acceptHandlers, handler);
+            },
+            onDidHide(handler) {
+                hideHandlers.push(handler);
+                return createDisposable(hideHandlers, handler);
+            },
+            show() {
+                void Promise.resolve().then(async () => {
+                    quickPick.selectedItems = await resolveSelections(quickPick.items);
+                    quickPick.activeItems = quickPick.selectedItems.length > 0 ?
+                        [quickPick.selectedItems[0]] :
+                        quickPick.items.filter((item) => item.target).slice(0, 1);
+                    for (const handler of activeHandlers) {
+                        handler(quickPick.activeItems);
+                    }
+                    for (const handler of acceptHandlers) {
+                        handler();
+                    }
+                    if (!hidden) {
+                        quickPick.hide();
+                    }
+                });
+            },
+            hide() {
+                if (hidden) {
+                    return;
+                }
+                hidden = true;
+                for (const handler of hideHandlers) {
+                    handler();
+                }
+            },
+            dispose() {},
+        };
+
+        return quickPick;
+    };
+
+    try {
+        vscode.window.showQuickPick = showQuickPickReplacement;
+        vscode.window.createQuickPick = createQuickPickReplacement;
+        const result = await callback();
+        if (options.requirePick && !invoked) {
+            throw new Error(options.requirePickMessage || 'Expected a Quick Pick review prompt');
+        }
+        return result;
+    } finally {
+        vscode.window.showQuickPick = originalShowQuickPick;
+        vscode.window.createQuickPick = originalCreateQuickPick;
     }
 }
 
@@ -873,8 +1016,46 @@ async function invokeAction(action, payload = {}) {
             await sleep(250);
             return {
                 clipboard: await vscode.env.clipboard.readText(),
+                exportRoot: await getProjectExportRootPath(),
                 files: getBridgeSnapshotFiles(),
                 selection: getSelectionInfo(),
+            };
+        }
+        case 'syncProjectMirror': {
+            await withQuickPickSelection(
+                payload.matchers || [],
+                () => withWarningSelection(
+                    'Sync Reviewed',
+                    () => vscode.commands.executeCommand(`${ROOT_NAME}.collaboration.syncProjectMirror`),
+                ),
+                { requirePick: true, requirePickMessage: 'Sync Project should open the review picker before syncing' },
+            );
+            await sleep(500);
+            return {
+                exportRoot: await getProjectExportRootPath(),
+                docs: listProjectDocs(),
+            };
+        }
+        case 'previewProjectMirrorSync': {
+            const bridge = getBridgeProvider();
+            if (!bridge) {
+                throw new Error('Codex bridge provider is unavailable');
+            }
+            return bridge.previewProjectMirrorSelections();
+        }
+        case 'syncProjectMirrorSelective': {
+            await withQuickPickSelection(
+                payload.matchers || [],
+                () => withWarningSelection(
+                    'Sync Selected',
+                    () => vscode.commands.executeCommand(`${ROOT_NAME}.collaboration.reviewProjectMirrorSync`),
+                ),
+                { requirePick: true, requirePickMessage: 'Review Sync should open the review picker before syncing' },
+            );
+            await sleep(500);
+            return {
+                exportRoot: await getProjectExportRootPath(),
+                docs: listProjectDocs(),
             };
         }
         case 'copySelectionSnapshotPath': {

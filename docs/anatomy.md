@@ -45,6 +45,7 @@ We will firstly take a glance at the project root directory in the separate view
 - `l10n` contains the localization files of the extension used by [vscode-nls](https://github.com/microsoft/vscode-nls), which functions together with `package.nls.*json`.
 - `patches` contains the patches for the node modules, which are applied by [patch-package](https://www.npmjs.com/package/patch-package) in the `postinstall` script of `package.json`.
 - `resources` contains the media resources of the extension, including the icons and the images.
+- `scripts` contains development and smoke-test helpers, including the review/browser verification harness used for the review panel, quoted-range recovery and reviewed mirror sync flows.
 
 ## `src`: Extension Source Code
 
@@ -111,7 +112,19 @@ The `class BaseAPI` is the the only export class in this file, whose function ca
 
 #### `src/api/extendedBase.ts`
 
-The exported `class ExtendedBaseAPI` extends the `class BaseAPI` with extra features provided in Overleaf Server Pro edition.
+The exported `class ExtendedBaseAPI` extends the `class BaseAPI` with extra features provided in Overleaf Server Pro edition and newer Overleaf deployments.
+
+**Interfaces**
+
+- `ProjectLinkedFileProvider` and `UrlLinkedFileProvider` describe the linked-file backends returned by the server.
+- `CommentThreadSchema`, `CommentThreadMessageSchema`, `DocumentReviewCommentSchema` and `DocumentRangesSchema` model the review payloads consumed by the review panel.
+- `ExtendedResponseSchema` bundles the `threads` / `ranges` maps returned by the review endpoints.
+
+**Class**
+
+The `class ExtendedBaseAPI` currently groups two clusters of endpoints:
+- **linked file API**: `(async) refreshLinkedFile`, `(async) createLinkedFile`
+- **review API**: `(async) getAllCommentThreads`, `(async) getAllDocumentRanges`, `(async) resolveCommentThread`, `(async) reopenResolvedCommentThread`, `(async) deleteResolvedCommentThread`, `(async) postCommentThreadMessage`, `(async) editCommentThreadMessage`, `(async) deleteCommentThreadMessage`
 
 #### `src/api/socketio.ts`
 The implementation of `socket.io-client`-based websocket API used by overleaf server.
@@ -124,7 +137,8 @@ The only difference exists in the handshake phase: whether the `projectId` param
 
 The exported interfaces `UpdateUserSchema`, `OnlineUserSchema`, `UpdateSchema` define the response schemas from the server.
 
-The exported interface `EventsHandler` defines various events which aggregated various events sent from server as shown in `this.updateEventHandlers`, and enable the functions of [virtual filesystem](#srccoreremotefilesystemproviderts)
+The exported interface `EventsHandler` defines various events which aggregated various events sent from server as shown in `this.updateEventHandlers`, and enable the functions of [virtual filesystem](#srccoreremotefilesystemproviderts).
+Besides document updates and collaborator cursors, it now also covers comment-thread lifecycle events such as resolve / reopen / delete and message create / edit / delete.
 
 **Class**
 
@@ -134,7 +148,7 @@ Specifically, the purposes of the major methods are listed below:
 - **public methods**
   - send events to server and get response: `(async) joinProject`, `(async) joinDoc`, `(async) leaveDoc`, `(async) applyOtUpdate`, `(async) getConnectedUsers`, `(async) updatePosition`
   - [alternative socketio](#srcapisocketioaltts) proxy: `(get) unSyncFileChanges`, `(async) syncFileChanges`
-  - `updateEventHandlers`: mapping from the `socketio` event names to the aggregated events defined in `interface EventsHandler`
+  - `updateEventHandlers`: mapping from the `socketio` event names to the aggregated events defined in `interface EventsHandler`, including the comment-thread websocket events used by the review panel
 
 
 #### `src/api/socketioAlt.ts`
@@ -166,7 +180,7 @@ Specifically, the purposes of the major methods are listed below:
   - `watchConfigurations`: watch the vscode configuration changes on refresh intervals, and reset the task interval when necessary.
 
 ### `src/collaboration`
-The standalone module for online users and chat message functions.
+The standalone module for collaborator presence, chat, native review UI and the local AI bridge workflows.
 
 #### `src/collaboration/clientManager.ts`
 The export `class ClientManager` exposes features to vscode via `(get) triggers` with:
@@ -179,12 +193,51 @@ The export `class ClientManager` exposes features to vscode via `(get) triggers`
   - "${ROOT_NAME}.collaboration.jumpToUser"
   - "${ROOT_NAME}.collaboration.revealChatView"
 
+The constructor also composes `ChatViewProvider`, `ReviewPanelProvider` and `CodexBridgeProvider`, then forwards all of their vscode registrations through the shared `triggers` getter so the collaboration layer is mounted as a single project-scoped bundle.
+
 #### `src/collaboration/chatViewProvider.ts`
 The export `class ChatViewProvider` exposes features to vscode via `(get) triggers` with:
 - **WebviewProvider**: the chat webview in the sidebar, whose source code is located in [views/chat-view](#viewschat-view)
 - **Commands**:
   - "${ROOT_NAME}.collaboration.copyLineRef": context menu to document editor to copy the line reference to clipboard
   - "${ROOT_NAME}.collaboration.insertLineRef": context menu to document editor to insert the line reference to the chat webview
+
+#### `src/collaboration/reviewPanelProvider.ts`
+The export `class ReviewPanelProvider` exposes features to vscode via `(get) triggers` with:
+- **TreeDataProvider / TreeView**: a native Explorer review tree grouped as `file -> Open / Resolved -> thread -> messages`.
+- **Decorations**: unresolved and resolved review ranges are rendered as editor highlights with gutter icons, and selection in the editor can reveal the matching thread in the tree.
+- **Commands**:
+  - "${ROOT_NAME}.collaboration.revealReviewView": focus the review tree
+  - "${ROOT_NAME}.collaboration.openReviewThread": open the quoted range for a thread or message
+  - "${ROOT_NAME}.collaboration.addComment"
+  - "${ROOT_NAME}.collaboration.replyToReviewThread"
+  - "${ROOT_NAME}.collaboration.resolveReviewThread"
+  - "${ROOT_NAME}.collaboration.reopenReviewThread"
+  - "${ROOT_NAME}.collaboration.editReviewMessage"
+  - "${ROOT_NAME}.collaboration.deleteReviewMessage"
+  - "${ROOT_NAME}.collaboration.deleteResolvedReviewThread"
+
+Internally it loads review state from `VirtualFileSystem.getAllDocumentReviews()`, listens to websocket comment events, polls as a fallback for servers without complete real-time coverage, and keeps the active file expanded while resolved buckets stay collapsed by default.
+
+#### `src/collaboration/reviewQuotedLocation.ts`
+This file contains the fuzzy quoted-range recovery helper used by `ReviewPanelProvider`.
+It uses `diff-match-patch` to relocate a quoted snippet near its original offset, so highlights and thread navigation can survive nearby text edits or mirror-sync changes even when the stored review offset is stale.
+
+#### `src/collaboration/codexBridgeProvider.ts`
+The export `class CodexBridgeProvider` exposes features to vscode via `(get) triggers` with:
+- **Commands for Codex snapshots**:
+  - "${ROOT_NAME}.collaboration.addFileSnapshotToCodex"
+  - "${ROOT_NAME}.collaboration.addSelectionSnapshotToCodex"
+  - "${ROOT_NAME}.collaboration.addProjectSnapshotToCodex"
+- **Commands for local mirror export / review-sync**:
+  - "${ROOT_NAME}.collaboration.copyFileSnapshotPath"
+  - "${ROOT_NAME}.collaboration.copySelectionSnapshotPath"
+  - "${ROOT_NAME}.collaboration.copyProjectSnapshotPath"
+  - "${ROOT_NAME}.collaboration.syncProjectMirror"
+  - "${ROOT_NAME}.collaboration.reviewProjectMirrorSync"
+- **TextDocumentContentProvider**: serves the live diff preview documents shown beside the chunk picker during selective sync review.
+
+The provider writes a stable per-project mirror under `globalStorageUri/codex-bridge/.../project-export`, stores a `.overleaf-workshop-sync.json` manifest, computes selectable text blocks with `diff-match-patch`, and syncs only reviewed changes back through the `VirtualFileSystem`.
 
 ### `src/compile`
 The standalone module for compiling and error diagnostics functions.
@@ -223,6 +276,13 @@ The export `class RemoteFileSystemProvider` exposes features to vscode via `(get
 - **FileSystemProvider**: via `class RemoteFileSystemProvider`, the most important components of this extension.
 - **Commands**:
   - "remoteFileSystem.prefetch": the command to access or warm-up the virtual filesystem anywhere in this extension.
+
+The underlying `class VirtualFileSystem` is also the project-scoped data/service hub used by the new collaboration features:
+- document writes are merged with `diff-match-patch` and pushed through OT updates, which is also what the reviewed mirror-sync flow reuses to avoid clobbering review ranges unnecessarily;
+- `(async) getAllDocumentReviews` combines `/ranges` and `/threads` into a review cache keyed by document / thread id;
+- `(async) createCommentThread` inserts the quoted comment marker through OT, then posts the first message through REST;
+- `(async) resolveCommentThread`, `(async) reopenResolvedCommentThread`, `(async) editCommentThreadMessage`, `(async) deleteCommentThreadMessage`, `(async) deleteResolvedCommentThread` provide the review actions used by the review tree;
+- path/URI resolution and file read/write helpers are reused by `CodexBridgeProvider` for raw project export and reviewed sync.
 
 ### `src/intellisense`
 The standalone module for auto-completion, document formatting and symbol provider functions.
@@ -313,6 +373,16 @@ A standalone vue project which provides chat webview and use `@vscode/webview-ui
 ### `views/pdf-viewer`
 A patched `pdf.js` release which holds the original release in the `views/pdf-viewer/vendor` folder, and apply `pdfjs*.patch` to it.
 The `index.js` and `index.css` files are the entry of the webview provided to [src/core/pdfViewEditorProvider](#srccorepdfvieweditorproviderts).
+
+## `scripts`: Verification Helpers
+
+### `scripts/review-smoke`
+This folder contains the smoke-test harness for the newer review and bridge features.
+
+- `vscodeHost.cjs` and `startHost.cjs` launch an Extension Development Host with the target project pre-opened.
+- `browserVerify.cjs` validates review data and write operations against a real Overleaf browser session.
+- `projectBridgeVerify.cjs`, `projectMirrorSyncVerify.cjs` and `projectMirrorSelectiveSyncVerify.cjs` exercise project export, full reviewed sync and selective reviewed sync flows.
+- `reviewQuotedLocationVerify.cjs` covers the fuzzy quoted-range matching helper used by editor decorations and thread navigation.
 
 ## Workflows
 

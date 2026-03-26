@@ -11,6 +11,7 @@ Open Overleaf (ShareLatex) projects in VSCode, with full collaboration support.
 ### User Guide
 
 The full user guide is available at [GitHub Wiki](https://github.com/overleaf-workshop/Overleaf-Workshop/wiki).
+The in-repo documentation index is available at [docs/README.md](./docs/README.md).
 
 ### Features
 
@@ -35,9 +36,26 @@ The full user guide is available at [GitHub Wiki](https://github.com/overleaf-wo
 
     <img src="https://raw.githubusercontent.com/overleaf-workshop/Overleaf-Workshop/master/docs/assets/demo06-chat.gif" height=400px/>
 
+- Review Panel and Inline Comment Threads
+  > Browse review threads by file, jump between highlighted ranges and thread entries, reply/resolve/reopen threads, and keep resolved discussions grouped separately.
+
+- Export Project and Reviewed Mirror Sync for AI-assisted Workflows
+  > Export a raw local mirror of the current Overleaf project, review proposed changes with a live diff preview, then sync all or selected text changes back to Overleaf.
+
 - Open Project Locally, Compile/Preview with [LaTeX-Workshop](https://github.com/James-Yu/LaTeX-Workshop)
 
     <img src="https://raw.githubusercontent.com/overleaf-workshop/Overleaf-Workshop/master/docs/assets/demo07-local.gif" height=400px/>
+
+### Review and Sync Workflow
+
+When you open a remote Overleaf `.tex` file, the editor toolbar exposes three project-mirror actions:
+
+- **Export Project**: export the raw project files to a stable local mirror folder and copy the folder path.
+- **Review + Sync All**: open a review picker with all detected mirror changes preselected, then sync only after confirmation.
+- **Review Sync**: open the same review picker with nothing preselected so you can approve chunks one by one.
+
+While browsing sync chunks, a larger live diff preview opens beside the picker so you can inspect the exact change before you approve it.
+For more details, see [docs/wiki.md](./docs/wiki.md#review-panel-and-comments) and [docs/wiki.md](./docs/wiki.md#ai-bridge-and-reviewed-mirror-sync).
 
 ### How to Login with Cookies
 

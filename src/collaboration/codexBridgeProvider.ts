@@ -1,3 +1,5 @@
+import * as crypto from 'crypto';
+import * as DiffMatchPatch from 'diff-match-patch';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { ROOT_NAME } from '../consts';
@@ -27,12 +29,138 @@ type ProjectSnapshotEntry = {
     skippedReason?: string,
 };
 
+type RemoteProjectFile = {
+    remotePath: string,
+    content: Uint8Array,
+    entityType: 'doc' | 'file',
+};
+
+type SyncManifestEntry = {
+    remotePath: string,
+    entityType: 'doc' | 'file',
+    text: boolean,
+    hash: string,
+};
+
+type SyncManifest = {
+    version: 1,
+    serverName: string,
+    projectId: string,
+    projectName: string,
+    updatedAt: string,
+    files: SyncManifestEntry[],
+};
+
+type LocalMirrorFile = {
+    remotePath: string,
+    content: Uint8Array,
+    isText: boolean,
+};
+
+type SyncIssue = {
+    remotePath: string,
+    reason: string,
+};
+
+type SyncTextBlock = {
+    id: string,
+    remotePath: string,
+    start: number,
+    end: number,
+    oldText: string,
+    newText: string,
+    lineStart: number,
+    lineEnd: number,
+    oldLineCount: number,
+    newLineStart: number,
+    newLineEnd: number,
+    newLineCount: number,
+    preview: string,
+};
+
+type ProjectSyncUpdate = LocalMirrorFile & {
+    hash: string,
+    baseContent: Uint8Array,
+    blocks?: SyncTextBlock[],
+};
+
+type ProjectSyncCreate = LocalMirrorFile & {
+    hash: string,
+};
+
+type SyncQuickPickTarget =
+    | {
+        kind: 'update',
+        remotePath: string,
+        blockId: string,
+    }
+    | {
+        kind: 'create',
+        remotePath: string,
+    }
+    | {
+        kind: 'delete',
+        remotePath: string,
+    };
+
+type SyncQuickPickItem = vscode.QuickPickItem & {
+    target?: SyncQuickPickTarget,
+};
+
+type ProjectSyncPlan = {
+    updates: ProjectSyncUpdate[],
+    creates: ProjectSyncCreate[],
+    deletes: SyncManifestEntry[],
+    alreadyCurrent: SyncManifestEntry[],
+    conflicts: SyncIssue[],
+    unsupported: SyncIssue[],
+    stale: SyncIssue[],
+    unchangedCount: number,
+};
+
+type PreparedProjectSyncPlan = {
+    exportRoot: vscode.Uri,
+    manifest: SyncManifest,
+    plan: ProjectSyncPlan,
+};
+
+type SyncSelectionPromptOptions = {
+    title: string,
+    placeHolder: string,
+    confirmLabel: string,
+    confirmMessage: string,
+    progressTitle: string,
+    emptySelectionMessage: string,
+    noEffectSelectionMessage: string,
+    pickAllByDefault: boolean,
+};
+
+type SyncSelectionPromptResult = {
+    selectedPlan: ProjectSyncPlan,
+    selectedTargets: SyncQuickPickTarget[],
+    totalSelectableChanges: number,
+};
+
+type SyncPreviewDocument = {
+    beforeUri: vscode.Uri,
+    afterUri: vscode.Uri,
+    beforeContent: string,
+    afterContent: string,
+    title: string,
+    key: string,
+};
+
 export class CodexBridgeProvider {
     private readonly textExtensions = new Set([
         '.bbx', '.bib', '.bst', '.cbx', '.cfg', '.cls', '.ctx', '.csv', '.def',
         '.json', '.ltx', '.lua', '.md', '.markdown', '.pgf', '.py', '.sh', '.sty',
         '.svg', '.tex', '.tikz', '.toml', '.tsv', '.txt', '.xml', '.yaml', '.yml',
     ]);
+    private readonly syncManifestFileName = '.overleaf-workshop-sync.json';
+    private readonly syncPreviewScheme = `${ROOT_NAME}-sync-preview`;
+    private readonly syncPreviewContent = new Map<string, string>();
+    private readonly syncPreviewEmitter = new vscode.EventEmitter<vscode.Uri>();
+    private activeSyncPreviewKey?: string;
 
     constructor(
         private readonly vfs: VirtualFileSystem,
@@ -127,6 +255,51 @@ export class CodexBridgeProvider {
         return vscode.Uri.joinPath(root, 'project-export');
     }
 
+    private getSyncManifestUri(exportRoot: vscode.Uri) {
+        return vscode.Uri.joinPath(exportRoot, this.syncManifestFileName);
+    }
+
+    private remotePathToUri(remotePath: string) {
+        return this.vfs.pathToUri(...remotePath.split('/').filter(Boolean));
+    }
+
+    private remotePathToRelativePath(remotePath: string) {
+        return remotePath.replace(/^\//, '').split('/').join(path.sep);
+    }
+
+    private relativePathToRemotePath(relativePath: string) {
+        return `/${relativePath.split(path.sep).join('/')}`;
+    }
+
+    private normalizeDocContent(content: Uint8Array) {
+        return new TextEncoder().encode(this.decodeText(content).replace(/\r\n/g, '\n'));
+    }
+
+    private getComparableContent(content: Uint8Array, entityType: 'doc' | 'file') {
+        return entityType === 'doc' ? this.normalizeDocContent(content) : content;
+    }
+
+    private hashContent(content: Uint8Array, entityType: 'doc' | 'file') {
+        return crypto.createHash('sha256').update(Buffer.from(this.getComparableContent(content, entityType))).digest('hex');
+    }
+
+    private isTextDocCandidate(remotePath: string, content: Uint8Array) {
+        return this.isLikelyText(remotePath, content);
+    }
+
+    private getDirtyOverleafDocuments() {
+        return vscode.workspace.textDocuments.filter((document) => document.isDirty && document.uri.scheme === ROOT_NAME);
+    }
+
+    provideTextDocumentContent(uri: vscode.Uri) {
+        return this.syncPreviewContent.get(uri.toString()) || '';
+    }
+
+    private updateSyncPreviewDocument(uri: vscode.Uri, content: string) {
+        this.syncPreviewContent.set(uri.toString(), content);
+        this.syncPreviewEmitter.fire(uri);
+    }
+
     private async writeSnapshot(kind: SnapshotKind, remotePath: string, fileName: string, content: string) {
         const projectRoot = await this.getBridgeProjectRoot();
         const remoteSegments = remotePath.split('/').filter(Boolean).map((segment) => this.sanitizeSegment(segment));
@@ -147,7 +320,7 @@ export class CodexBridgeProvider {
     }
 
     private async readRemoteFile(remotePath: string) {
-        const uri = this.vfs.pathToUri(remotePath);
+        const uri = this.remotePathToUri(remotePath);
         try {
             return await this.vfs.openFile(uri);
         } catch (error) {
@@ -165,15 +338,86 @@ export class CodexBridgeProvider {
         await this.vfs.init();
         const entries = this.vfs.walk((entity) => entity._type === 'doc' || entity._type === 'file')
             .sort((left, right) => left.path.localeCompare(right.path));
-        const files: {remotePath: string, content: Uint8Array}[] = [];
+        const files: RemoteProjectFile[] = [];
 
         for (const entry of entries) {
             const remotePath = entry.path;
             const content = await this.readRemoteFile(remotePath);
-            files.push({remotePath, content});
+            files.push({remotePath, content, entityType: entry.entity._type as 'doc' | 'file'});
         }
 
         return files;
+    }
+
+    private async writeSyncManifest(exportRoot: vscode.Uri, fileEntries: RemoteProjectFile[]) {
+        const manifest: SyncManifest = {
+            version: 1,
+            serverName: this.vfs.serverName,
+            projectId: this.vfs.projectId,
+            projectName: this.vfs.projectName,
+            updatedAt: new Date().toISOString(),
+            files: fileEntries
+                .map((entry) => ({
+                    remotePath: entry.remotePath,
+                    entityType: entry.entityType,
+                    text: this.isTextDocCandidate(entry.remotePath, entry.content),
+                    hash: this.hashContent(entry.content, entry.entityType),
+                }))
+                .sort((left, right) => left.remotePath.localeCompare(right.remotePath)),
+        };
+
+        const manifestUri = this.getSyncManifestUri(exportRoot);
+        await vscode.workspace.fs.writeFile(
+            manifestUri,
+            new TextEncoder().encode(JSON.stringify(manifest, null, 2)),
+        );
+    }
+
+    private async readSyncManifest(exportRoot: vscode.Uri) {
+        try {
+            const raw = await vscode.workspace.fs.readFile(this.getSyncManifestUri(exportRoot));
+            const parsed = JSON.parse(this.decodeText(raw)) as SyncManifest;
+            if (parsed.version !== 1 || !Array.isArray(parsed.files)) {
+                return undefined;
+            }
+            return parsed;
+        } catch {
+            return undefined;
+        }
+    }
+
+    private async listLocalMirrorFiles(exportRoot: vscode.Uri) {
+        const files: LocalMirrorFile[] = [];
+        const queue: vscode.Uri[] = [exportRoot];
+
+        while (queue.length > 0) {
+            const nextUri = queue.shift()!;
+            const entries = await vscode.workspace.fs.readDirectory(nextUri);
+            for (const [name, fileType] of entries) {
+                const childUri = vscode.Uri.joinPath(nextUri, name);
+                if (fileType === vscode.FileType.Directory) {
+                    queue.push(childUri);
+                    continue;
+                }
+                if (fileType !== vscode.FileType.File) {
+                    continue;
+                }
+
+                const relativePath = path.relative(exportRoot.fsPath, childUri.fsPath);
+                if (relativePath === this.syncManifestFileName) {
+                    continue;
+                }
+
+                const content = await vscode.workspace.fs.readFile(childUri);
+                files.push({
+                    remotePath: this.relativePathToRemotePath(relativePath),
+                    content,
+                    isText: this.isTextDocCandidate(relativePath, content),
+                });
+            }
+        }
+
+        return files.sort((left, right) => left.remotePath.localeCompare(right.remotePath));
     }
 
     private buildFileSnapshot(target: ActiveTarget) {
@@ -379,10 +623,993 @@ export class CodexBridgeProvider {
             await vscode.workspace.fs.writeFile(targetUri, entry.content);
         }
 
+        await this.writeSyncManifest(exportRoot, fileEntries);
+
         return {
             rootUri: exportRoot,
             fileCount: fileEntries.length,
         };
+    }
+
+    private async ensureRemoteDirectory(remotePath: string) {
+        const segments = remotePath.split('/').filter(Boolean).slice(0, -1);
+        let currentPath = '';
+        for (const segment of segments) {
+            currentPath += `/${segment}`;
+            const uri = this.remotePathToUri(currentPath);
+            try {
+                await vscode.workspace.fs.stat(uri);
+            } catch {
+                await vscode.workspace.fs.createDirectory(uri);
+            }
+        }
+    }
+
+    private async createTextDocument(remotePath: string, content: Uint8Array) {
+        const normalizedContent = this.normalizeDocContent(content);
+        const uri = this.remotePathToUri(remotePath);
+        await this.ensureRemoteDirectory(remotePath);
+        await this.vfs.writeFile(uri, new Uint8Array(), true, false);
+        if (normalizedContent.length > 0) {
+            await this.readRemoteFile(remotePath);
+            await this.vfs.writeFile(uri, normalizedContent, false, true);
+        }
+    }
+
+    private previewLines(text: string, maxLines: number, fromEnd: boolean = false) {
+        const lines = text.replace(/\r\n/g, '\n').split('\n');
+        if (lines.length > 0 && lines[lines.length - 1] === '') {
+            lines.pop();
+        }
+
+        const selected = fromEnd ? lines.slice(-maxLines) : lines.slice(0, maxLines);
+        const truncated = lines.length > maxLines;
+        return {
+            lines: selected.map((line) => this.formatPreviewLine(line)),
+            truncated,
+        };
+    }
+
+    private formatPreviewLine(line: string) {
+        const visibleLine = line === '' ? '(blank)' : line.replace(/\t/g, '    ');
+        return visibleLine.length > 120 ? `${visibleLine.slice(0, 117)}...` : visibleLine;
+    }
+
+    private countChangedLines(text: string) {
+        if (text.length === 0) {
+            return 0;
+        }
+
+        const lines = text.replace(/\r\n/g, '\n').split('\n');
+        if (lines.length > 0 && lines[lines.length - 1] === '') {
+            lines.pop();
+        }
+
+        return Math.max(lines.length, 1);
+    }
+
+    private lineNumberAt(text: string, offset: number) {
+        return text.slice(0, Math.max(0, offset)).split('\n').length;
+    }
+
+    private formatUnifiedDiffRange(lineStart: number, lineCount: number) {
+        return `${Math.max(1, lineStart)},${lineCount}`;
+    }
+
+    private buildSyncBlockHeader(block: Pick<SyncTextBlock, 'lineStart' | 'oldLineCount' | 'newLineStart' | 'newLineCount'>) {
+        return `@@ -${this.formatUnifiedDiffRange(block.lineStart, block.oldLineCount)} +${this.formatUnifiedDiffRange(block.newLineStart, block.newLineCount)} @@`;
+    }
+
+    private buildSyncBlockPreview(baseText: string, block: Omit<SyncTextBlock, 'id' | 'remotePath' | 'preview'>) {
+        const before = this.previewLines(baseText.slice(0, block.start), 2, true);
+        const removed = this.previewLines(block.oldText, 4, false);
+        const added = this.previewLines(block.newText, 4, false);
+        const after = this.previewLines(baseText.slice(block.end), 2, false);
+        const parts = [
+            this.buildSyncBlockHeader(block),
+            ...before.lines.map((line) => `  ${line}`),
+            ...(removed.lines.length > 0 ? removed.lines.map((line) => `- ${line}`) : []),
+            ...(removed.truncated ? ['- ...'] : []),
+            ...(added.lines.length > 0 ? added.lines.map((line) => `+ ${line}`) : []),
+            ...(added.truncated ? ['+ ...'] : []),
+            ...after.lines.map((line) => `  ${line}`),
+        ];
+        return parts.join('\n');
+    }
+
+    private buildTextSyncBlocks(update: ProjectSyncUpdate) {
+        if (update.blocks) {
+            return update.blocks;
+        }
+
+        const dmp = new DiffMatchPatch() as any as {
+            diff_main: (text1: string, text2: string, checklines?: boolean) => Array<[number, string]>,
+            diff_cleanupSemantic: (diffs: Array<[number, string]>) => void,
+            diff_linesToChars_: (text1: string, text2: string) => {chars1: string, chars2: string, lineArray: string[]},
+            diff_charsToLines_: (diffs: Array<[number, string]>, lineArray: string[]) => void,
+        };
+        const baseText = this.decodeText(update.baseContent);
+        const localText = this.decodeText(update.content);
+        const lineMode = dmp.diff_linesToChars_(baseText, localText);
+        const diffs = dmp.diff_main(lineMode.chars1, lineMode.chars2, false) as Array<[number, string]>;
+        dmp.diff_charsToLines_(diffs, lineMode.lineArray);
+
+        const blocks: SyncTextBlock[] = [];
+        let baseCursor = 0;
+        let localCursor = 0;
+        let blockIndex = 0;
+
+        for (let index = 0; index < diffs.length;) {
+            const [operation, text] = diffs[index];
+            if (operation === 0) {
+                baseCursor += text.length;
+                localCursor += text.length;
+                index += 1;
+                continue;
+            }
+
+            const start = baseCursor;
+            const newStart = localCursor;
+            let oldText = '';
+            let newText = '';
+            while (index < diffs.length && diffs[index][0] !== 0) {
+                const [currentOperation, currentText] = diffs[index];
+                if (currentOperation !== 1) {
+                    oldText += currentText;
+                    baseCursor += currentText.length;
+                }
+                if (currentOperation !== -1) {
+                    newText += currentText;
+                    localCursor += currentText.length;
+                }
+                index += 1;
+            }
+
+            const end = baseCursor;
+            const lineStart = this.lineNumberAt(baseText, start);
+            const oldLineCount = this.countChangedLines(oldText);
+            const newLineStart = this.lineNumberAt(localText, newStart);
+            const newLineCount = this.countChangedLines(newText);
+            const lineEnd = oldLineCount > 0 ? lineStart + oldLineCount - 1 : lineStart;
+            const newLineEnd = newLineCount > 0 ? newLineStart + newLineCount - 1 : newLineStart;
+            const blockWithoutPreview = {
+                id: `${update.remotePath}#${blockIndex}`,
+                remotePath: update.remotePath,
+                start,
+                end,
+                oldText,
+                newText,
+                lineStart,
+                lineEnd,
+                oldLineCount,
+                newLineStart,
+                newLineEnd,
+                newLineCount,
+            } satisfies Omit<SyncTextBlock, 'preview'>;
+            blocks.push({
+                ...blockWithoutPreview,
+                preview: this.buildSyncBlockPreview(baseText, blockWithoutPreview),
+            });
+            blockIndex += 1;
+        }
+
+        update.blocks = blocks;
+        return blocks;
+    }
+
+    private applySelectedTextBlocks(baseText: string, blocks: SyncTextBlock[], selectedBlockIds: Set<string>) {
+        let cursor = 0;
+        let merged = '';
+        for (const block of blocks) {
+            merged += baseText.slice(cursor, block.start);
+            merged += selectedBlockIds.has(block.id) ? block.newText : baseText.slice(block.start, block.end);
+            cursor = block.end;
+        }
+        merged += baseText.slice(cursor);
+        return merged;
+    }
+
+    private buildCreatePreview(content: Uint8Array) {
+        const preview = this.previewLines(this.decodeText(content), 8, false);
+        return [
+            '@@ new file @@',
+            ...preview.lines.map((line) => `+ ${line}`),
+            ...(preview.truncated ? ['+ ...'] : []),
+        ].join('\n');
+    }
+
+    private buildDeletePreview(remotePath: string) {
+        return [
+            '@@ delete file @@',
+            `- ${remotePath}`,
+        ].join('\n');
+    }
+
+    private buildQuickPickPreviewSummary(text: string, prefix: string, emptyLabel: string) {
+        const preview = this.previewLines(text, 2, false);
+        if (preview.lines.length === 0) {
+            return `${prefix} ${emptyLabel}`;
+        }
+        const meaningfulLines = preview.lines.filter((line) => line !== '(blank)');
+        const selectedLines = (meaningfulLines.length > 0 ? meaningfulLines : preview.lines).slice(0, 2);
+        const suffix = preview.truncated ? '\n  ...' : '';
+        return [
+            ...selectedLines.map((line, index) => `${index === 0 ? prefix : ' '} ${line}`),
+            ...(suffix ? [suffix] : []),
+        ].join('\n');
+    }
+
+    private buildSyncBlockQuickPickDetail(block: SyncTextBlock) {
+        return [
+            this.buildSyncBlockHeader(block),
+            this.buildQuickPickPreviewSummary(block.oldText, '-', '(no removed text)'),
+            this.buildQuickPickPreviewSummary(block.newText, '+', '(no added text)'),
+            vscode.l10n.t('Live preview opens beside the picker.'),
+        ].join('\n');
+    }
+
+    private buildSyncBlockLabel(block: SyncTextBlock) {
+        if (block.oldLineCount === 0) {
+            return vscode.l10n.t('Insert at line {line}', {line: block.newLineStart});
+        }
+        if (block.newLineCount === 0) {
+            return block.lineStart === block.lineEnd ?
+                vscode.l10n.t('Delete line {line}', {line: block.lineStart}) :
+                vscode.l10n.t('Delete lines {start}-{end}', {start: block.lineStart, end: block.lineEnd});
+        }
+
+        return block.lineStart === block.lineEnd ?
+            vscode.l10n.t('Update line {line}', {line: block.lineStart}) :
+            vscode.l10n.t('Update lines {start}-{end}', {start: block.lineStart, end: block.lineEnd});
+    }
+
+    private buildSelectiveSyncQuickPickItems(plan: ProjectSyncPlan, pickAllByDefault: boolean) {
+        const items: SyncQuickPickItem[] = [];
+
+        for (const update of plan.updates) {
+            const blocks = this.buildTextSyncBlocks(update);
+            if (blocks.length === 0) {
+                continue;
+            }
+
+            items.push({
+                label: this.remotePathToRelativePath(update.remotePath),
+                kind: vscode.QuickPickItemKind.Separator,
+            });
+
+            for (const block of blocks) {
+                items.push({
+                    label: this.buildSyncBlockLabel(block),
+                    description: update.remotePath,
+                    detail: this.buildSyncBlockQuickPickDetail(block),
+                    picked: pickAllByDefault,
+                    alwaysShow: true,
+                    target: {
+                        kind: 'update',
+                        remotePath: update.remotePath,
+                        blockId: block.id,
+                    },
+                });
+            }
+        }
+
+        if (plan.creates.length > 0) {
+            items.push({
+                label: vscode.l10n.t('New files'),
+                kind: vscode.QuickPickItemKind.Separator,
+            });
+            for (const create of plan.creates) {
+                items.push({
+                    label: vscode.l10n.t('Create {fileName}', {
+                        fileName: this.remotePathToRelativePath(create.remotePath),
+                    }),
+                    description: create.remotePath,
+                    detail: [
+                        this.buildQuickPickPreviewSummary(this.decodeText(create.content), '+', '(empty file)'),
+                        vscode.l10n.t('Live preview opens beside the picker.'),
+                    ].join('\n'),
+                    picked: pickAllByDefault,
+                    alwaysShow: true,
+                    target: {
+                        kind: 'create',
+                        remotePath: create.remotePath,
+                    },
+                });
+            }
+        }
+
+        if (plan.deletes.length > 0) {
+            items.push({
+                label: vscode.l10n.t('Deletes'),
+                kind: vscode.QuickPickItemKind.Separator,
+            });
+            for (const deletion of plan.deletes) {
+                items.push({
+                    label: vscode.l10n.t('Delete {fileName}', {
+                        fileName: this.remotePathToRelativePath(deletion.remotePath),
+                    }),
+                    description: deletion.remotePath,
+                    detail: [
+                        this.buildDeletePreview(deletion.remotePath),
+                        vscode.l10n.t('Live preview opens beside the picker.'),
+                    ].join('\n'),
+                    picked: pickAllByDefault,
+                    alwaysShow: true,
+                    target: {
+                        kind: 'delete',
+                        remotePath: deletion.remotePath,
+                    },
+                });
+            }
+        }
+
+        return items;
+    }
+
+    private getSyncPreviewUri(side: 'before' | 'after', remotePath: string) {
+        const extension = path.posix.extname(remotePath) || '.txt';
+        const baseName = path.posix.basename(remotePath, extension) || 'preview';
+        return vscode.Uri.from({
+            scheme: this.syncPreviewScheme,
+            path: `/${side}-${this.sanitizeSegment(baseName)}${extension}`,
+        });
+    }
+
+    private buildPreviewExcerpt(text: string, lineStart: number, lineEnd: number, contextLines: number = 8) {
+        const normalized = text.replace(/\r\n/g, '\n');
+        const lines = normalized.split('\n');
+        const hasTrailingNewline = normalized.endsWith('\n');
+        if (hasTrailingNewline) {
+            lines.pop();
+        }
+
+        if (lines.length === 0) {
+            return '';
+        }
+
+        const safeStart = Math.max(1, lineStart);
+        const safeEnd = Math.max(safeStart, lineEnd);
+        const sliceStart = Math.max(0, safeStart - 1 - contextLines);
+        const sliceEnd = Math.min(lines.length, safeEnd + contextLines);
+        const excerpt = lines.slice(sliceStart, sliceEnd).join('\n');
+
+        return hasTrailingNewline || sliceEnd < lines.length ? `${excerpt}\n` : excerpt;
+    }
+
+    private buildSyncPreviewTitle(label: string, remotePath: string) {
+        return vscode.l10n.t('{label} - {fileName}', {
+            label,
+            fileName: this.remotePathToRelativePath(remotePath),
+        });
+    }
+
+    private buildSyncPreviewDocument(plan: ProjectSyncPlan, target: SyncQuickPickTarget) {
+        if (target.kind === 'update') {
+            const update = plan.updates.find((item) => item.remotePath === target.remotePath);
+            const block = update && this.buildTextSyncBlocks(update).find((item) => item.id === target.blockId);
+            if (!update || !block) {
+                return undefined;
+            }
+
+            const baseText = this.decodeText(update.baseContent);
+            const blocks = this.buildTextSyncBlocks(update);
+            const mergedText = this.applySelectedTextBlocks(baseText, blocks, new Set([block.id]));
+            return {
+                beforeUri: this.getSyncPreviewUri('before', update.remotePath),
+                afterUri: this.getSyncPreviewUri('after', update.remotePath),
+                beforeContent: this.buildPreviewExcerpt(baseText, block.lineStart, block.lineEnd),
+                afterContent: this.buildPreviewExcerpt(mergedText, block.newLineStart, block.newLineEnd),
+                title: this.buildSyncPreviewTitle(this.buildSyncBlockLabel(block), update.remotePath),
+                key: `update:${block.id}`,
+            } satisfies SyncPreviewDocument;
+        }
+
+        if (target.kind === 'create') {
+            const create = plan.creates.find((item) => item.remotePath === target.remotePath);
+            if (!create) {
+                return undefined;
+            }
+
+            return {
+                beforeUri: this.getSyncPreviewUri('before', create.remotePath),
+                afterUri: this.getSyncPreviewUri('after', create.remotePath),
+                beforeContent: '',
+                afterContent: this.decodeText(create.content),
+                title: this.buildSyncPreviewTitle(vscode.l10n.t('Create file'), create.remotePath),
+                key: `create:${create.remotePath}`,
+            } satisfies SyncPreviewDocument;
+        }
+
+        const deletion = plan.deletes.find((item) => item.remotePath === target.remotePath);
+        if (!deletion) {
+            return undefined;
+        }
+
+        return {
+            beforeUri: this.getSyncPreviewUri('before', deletion.remotePath),
+            afterUri: this.getSyncPreviewUri('after', deletion.remotePath),
+            beforeContent: `${vscode.l10n.t('Delete this file from Overleaf:')}\n${deletion.remotePath}\n`,
+            afterContent: '',
+            title: this.buildSyncPreviewTitle(vscode.l10n.t('Delete file'), deletion.remotePath),
+            key: `delete:${deletion.remotePath}`,
+        } satisfies SyncPreviewDocument;
+    }
+
+    private async showSyncPreviewDocument(plan: ProjectSyncPlan, target?: SyncQuickPickTarget) {
+        if (!target) {
+            return;
+        }
+
+        const preview = this.buildSyncPreviewDocument(plan, target);
+        if (!preview) {
+            return;
+        }
+
+        this.updateSyncPreviewDocument(preview.beforeUri, preview.beforeContent);
+        this.updateSyncPreviewDocument(preview.afterUri, preview.afterContent);
+
+        if (this.activeSyncPreviewKey === preview.key) {
+            return;
+        }
+
+        this.activeSyncPreviewKey = preview.key;
+        await vscode.commands.executeCommand(
+            'vscode.diff',
+            preview.beforeUri,
+            preview.afterUri,
+            preview.title,
+            {
+                preview: true,
+                preserveFocus: true,
+                viewColumn: vscode.ViewColumn.Beside,
+            },
+        );
+    }
+
+    async previewProjectMirrorSelections() {
+        const prepared = await this.prepareProjectSyncPlan();
+        if (!prepared) {
+            return undefined;
+        }
+
+        const items = this.buildSelectiveSyncQuickPickItems(prepared.plan, true)
+            .filter((item) => item.target)
+            .map((item) => ({
+                label: item.label,
+                description: item.description,
+                detail: item.detail,
+                target: item.target,
+            }));
+
+        return {
+            summary: this.buildSyncSummary(prepared.plan),
+            items,
+        };
+    }
+
+    private buildSelectedProjectSyncPlan(plan: ProjectSyncPlan, selectedTargets: SyncQuickPickTarget[]) {
+        const selectedUpdateBlocks = new Map<string, Set<string>>();
+        const selectedCreates = new Set<string>();
+        const selectedDeletes = new Set<string>();
+
+        for (const target of selectedTargets) {
+            if (target.kind === 'update') {
+                const selected = selectedUpdateBlocks.get(target.remotePath) || new Set<string>();
+                selected.add(target.blockId);
+                selectedUpdateBlocks.set(target.remotePath, selected);
+                continue;
+            }
+            if (target.kind === 'create') {
+                selectedCreates.add(target.remotePath);
+                continue;
+            }
+            selectedDeletes.add(target.remotePath);
+        }
+
+        const selectedPlan: ProjectSyncPlan = {
+            updates: [],
+            creates: plan.creates.filter((create) => selectedCreates.has(create.remotePath)),
+            deletes: plan.deletes.filter((deletion) => selectedDeletes.has(deletion.remotePath)),
+            alreadyCurrent: plan.alreadyCurrent,
+            conflicts: plan.conflicts,
+            unsupported: plan.unsupported,
+            stale: plan.stale,
+            unchangedCount: plan.unchangedCount,
+        };
+
+        for (const update of plan.updates) {
+            const selectedBlockIds = selectedUpdateBlocks.get(update.remotePath);
+            if (!selectedBlockIds || selectedBlockIds.size === 0) {
+                continue;
+            }
+
+            const blocks = this.buildTextSyncBlocks(update);
+            const mergedText = this.applySelectedTextBlocks(
+                this.decodeText(update.baseContent),
+                blocks,
+                selectedBlockIds,
+            );
+            const mergedContent = this.normalizeDocContent(new TextEncoder().encode(mergedText));
+            const mergedHash = this.hashContent(mergedContent, 'doc');
+            const baseHash = this.hashContent(update.baseContent, 'doc');
+            if (mergedHash === baseHash) {
+                continue;
+            }
+
+            selectedPlan.updates.push({
+                ...update,
+                content: mergedContent,
+                hash: mergedHash,
+            });
+        }
+
+        return selectedPlan;
+    }
+
+    private async prepareProjectSyncPlan() {
+        const dirtyDocuments = this.getDirtyOverleafDocuments();
+        if (dirtyDocuments.length > 0) {
+            const examples = dirtyDocuments.slice(0, 3).map((document) => path.posix.basename(document.uri.path)).join(', ');
+            vscode.window.showErrorMessage(
+                vscode.l10n.t('Save or revert open Overleaf editors before syncing the mirror: {examples}', {examples}),
+            );
+            return undefined;
+        }
+
+        const exportRoot = await this.getProjectExportRoot();
+        const manifest = await this.readSyncManifest(exportRoot);
+        if (!manifest) {
+            vscode.window.showErrorMessage(
+                vscode.l10n.t('Export Project once to create the mirror. After that, Review Sync can run directly in later sessions.'),
+            );
+            return undefined;
+        }
+
+        if (manifest.serverName !== this.vfs.serverName || manifest.projectId !== this.vfs.projectId) {
+            vscode.window.showErrorMessage(
+                vscode.l10n.t('This mirror belongs to a different Overleaf project. Export this project again before syncing.'),
+            );
+            return undefined;
+        }
+
+        const plan = await vscode.window.withProgress({
+            location: vscode.ProgressLocation.Notification,
+            title: vscode.l10n.t('Planning mirror sync...'),
+        }, async () => this.buildProjectSyncPlan(exportRoot, manifest));
+
+        return {exportRoot, manifest, plan} satisfies PreparedProjectSyncPlan;
+    }
+
+    private showNoActionableSyncPlan(plan: ProjectSyncPlan) {
+        const summary = this.buildSyncSummary(plan);
+        const severity = plan.conflicts.length || plan.unsupported.length || plan.stale.length ? 'warn' : 'info';
+        const message = severity === 'warn'
+            ? vscode.l10n.t('No syncable mirror changes.\n{summary}', {summary})
+            : vscode.l10n.t('The mirror is already in sync.');
+        if (severity === 'warn') {
+            vscode.window.showWarningMessage(message);
+        } else {
+            vscode.window.showInformationMessage(message);
+        }
+    }
+
+    private async buildProjectSyncPlan(exportRoot: vscode.Uri, manifest: SyncManifest) {
+        const remoteFiles = await this.readProjectFiles();
+        const localFiles = await this.listLocalMirrorFiles(exportRoot);
+        const remoteByPath = new Map(remoteFiles.map((entry) => [entry.remotePath, entry]));
+        const localByPath = new Map(localFiles.map((entry) => [entry.remotePath, entry]));
+        const manifestByPath = new Map(manifest.files.map((entry) => [entry.remotePath, entry]));
+
+        const plan: ProjectSyncPlan = {
+            updates: [],
+            creates: [],
+            deletes: [],
+            alreadyCurrent: [],
+            conflicts: [],
+            unsupported: [],
+            stale: [],
+            unchangedCount: 0,
+        };
+
+        for (const manifestEntry of manifest.files) {
+            const localFile = localByPath.get(manifestEntry.remotePath);
+            const remoteFile = remoteByPath.get(manifestEntry.remotePath);
+
+            if (!localFile) {
+                if (!remoteFile) {
+                    continue;
+                }
+
+                const remoteHash = this.hashContent(remoteFile.content, remoteFile.entityType);
+                if (remoteFile.entityType !== manifestEntry.entityType || remoteHash !== manifestEntry.hash) {
+                    plan.conflicts.push({
+                        remotePath: manifestEntry.remotePath,
+                        reason: vscode.l10n.t('Deleted locally, but the Overleaf copy changed since export.'),
+                    });
+                    continue;
+                }
+
+                plan.deletes.push(manifestEntry);
+                continue;
+            }
+
+            const localHash = this.hashContent(localFile.content, manifestEntry.entityType);
+            if (localHash === manifestEntry.hash) {
+                plan.unchangedCount += 1;
+                if (!remoteFile) {
+                    plan.stale.push({
+                        remotePath: manifestEntry.remotePath,
+                        reason: vscode.l10n.t('Unchanged locally, but the Overleaf copy is missing.'),
+                    });
+                } else {
+                    const remoteHash = this.hashContent(remoteFile.content, remoteFile.entityType);
+                    if (remoteFile.entityType !== manifestEntry.entityType || remoteHash !== manifestEntry.hash) {
+                        plan.stale.push({
+                            remotePath: manifestEntry.remotePath,
+                            reason: vscode.l10n.t('Unchanged locally, but the Overleaf copy changed since export.'),
+                        });
+                    }
+                }
+                continue;
+            }
+
+            if (!remoteFile) {
+                plan.conflicts.push({
+                    remotePath: manifestEntry.remotePath,
+                    reason: vscode.l10n.t('Changed locally, but the Overleaf copy is missing.'),
+                });
+                continue;
+            }
+
+            const remoteHash = this.hashContent(remoteFile.content, remoteFile.entityType);
+            if (remoteFile.entityType === manifestEntry.entityType && remoteHash === localHash) {
+                plan.alreadyCurrent.push({
+                    remotePath: manifestEntry.remotePath,
+                    entityType: remoteFile.entityType,
+                    text: this.isTextDocCandidate(manifestEntry.remotePath, remoteFile.content),
+                    hash: localHash,
+                });
+                continue;
+            }
+
+            if (remoteFile.entityType !== manifestEntry.entityType || remoteHash !== manifestEntry.hash) {
+                plan.conflicts.push({
+                    remotePath: manifestEntry.remotePath,
+                    reason: vscode.l10n.t('Both the mirror and Overleaf changed since export.'),
+                });
+                continue;
+            }
+
+            if (manifestEntry.entityType !== 'doc') {
+                plan.unsupported.push({
+                    remotePath: manifestEntry.remotePath,
+                    reason: vscode.l10n.t('Existing uploaded files do not support character-level sync yet.'),
+                });
+                continue;
+            }
+
+            if (!localFile.isText) {
+                plan.unsupported.push({
+                    remotePath: manifestEntry.remotePath,
+                    reason: vscode.l10n.t('Binary content cannot be synced as an Overleaf text document.'),
+                });
+                continue;
+            }
+
+            plan.updates.push({
+                ...localFile,
+                hash: localHash,
+                baseContent: this.normalizeDocContent(remoteFile.content),
+                content: this.normalizeDocContent(localFile.content),
+            });
+        }
+
+        for (const localFile of localFiles) {
+            if (manifestByPath.has(localFile.remotePath)) {
+                continue;
+            }
+
+            const remoteFile = remoteByPath.get(localFile.remotePath);
+            if (remoteFile) {
+                const remoteHash = this.hashContent(remoteFile.content, remoteFile.entityType);
+                const localHash = this.hashContent(localFile.content, remoteFile.entityType);
+                if (remoteFile.entityType === 'doc' && localHash === remoteHash) {
+                    plan.alreadyCurrent.push({
+                        remotePath: localFile.remotePath,
+                        entityType: remoteFile.entityType,
+                        text: true,
+                        hash: localHash,
+                    });
+                    continue;
+                }
+
+                plan.conflicts.push({
+                    remotePath: localFile.remotePath,
+                    reason: vscode.l10n.t('The mirror has a new file, but Overleaf already has a different file at that path.'),
+                });
+                continue;
+            }
+
+            if (!localFile.isText) {
+                plan.unsupported.push({
+                    remotePath: localFile.remotePath,
+                    reason: vscode.l10n.t('New binary files are not supported by mirror sync yet.'),
+                });
+                continue;
+            }
+
+            plan.creates.push({
+                ...localFile,
+                hash: this.hashContent(localFile.content, 'doc'),
+                content: this.normalizeDocContent(localFile.content),
+            });
+        }
+
+        return plan;
+    }
+
+    private formatIssuePreview(items: SyncIssue[], maxItems: number = 3) {
+        return items
+            .slice(0, maxItems)
+            .map((item) => path.posix.basename(item.remotePath))
+            .join(', ');
+    }
+
+    private buildSyncSummary(plan: ProjectSyncPlan) {
+        const summaryParts = [
+            vscode.l10n.t('{count} update(s)', {count: plan.updates.length}),
+            vscode.l10n.t('{count} new file(s)', {count: plan.creates.length}),
+            vscode.l10n.t('{count} delete(s)', {count: plan.deletes.length}),
+        ];
+
+        if (plan.conflicts.length > 0) {
+            summaryParts.push(vscode.l10n.t('{count} conflict(s)', {count: plan.conflicts.length}));
+        }
+        if (plan.unsupported.length > 0) {
+            summaryParts.push(vscode.l10n.t('{count} unsupported change(s)', {count: plan.unsupported.length}));
+        }
+        if (plan.stale.length > 0) {
+            summaryParts.push(vscode.l10n.t('{count} stale mirror file(s)', {count: plan.stale.length}));
+        }
+
+        let detail = summaryParts.join(', ');
+        if (plan.conflicts.length > 0) {
+            detail += `\n${vscode.l10n.t('Conflicts: {items}', {items: this.formatIssuePreview(plan.conflicts)})}`;
+        }
+        if (plan.unsupported.length > 0) {
+            detail += `\n${vscode.l10n.t('Unsupported: {items}', {items: this.formatIssuePreview(plan.unsupported)})}`;
+        }
+        if (plan.stale.length > 0) {
+            detail += `\n${vscode.l10n.t('Stale mirror: {items}', {items: this.formatIssuePreview(plan.stale)})}`;
+        }
+
+        return detail;
+    }
+
+    private async applyProjectSyncPlan(exportRoot: vscode.Uri, manifest: SyncManifest, plan: ProjectSyncPlan) {
+        const nextManifestEntries = new Map(manifest.files.map((entry) => [entry.remotePath, entry]));
+
+        for (const entry of plan.alreadyCurrent) {
+            nextManifestEntries.set(entry.remotePath, entry);
+        }
+
+        for (const update of plan.updates) {
+            const uri = this.remotePathToUri(update.remotePath);
+            await this.vfs.writeFile(uri, update.content, false, true);
+            nextManifestEntries.set(update.remotePath, {
+                remotePath: update.remotePath,
+                entityType: 'doc',
+                text: true,
+                hash: update.hash,
+            });
+        }
+
+        for (const create of plan.creates) {
+            await this.createTextDocument(create.remotePath, create.content);
+            nextManifestEntries.set(create.remotePath, {
+                remotePath: create.remotePath,
+                entityType: 'doc',
+                text: true,
+                hash: create.hash,
+            });
+        }
+
+        for (const deletion of plan.deletes) {
+            await vscode.workspace.fs.delete(this.remotePathToUri(deletion.remotePath), {recursive: true, useTrash: false});
+            nextManifestEntries.delete(deletion.remotePath);
+        }
+
+        const updatedManifest: SyncManifest = {
+            ...manifest,
+            projectName: this.vfs.projectName,
+            updatedAt: new Date().toISOString(),
+            files: Array.from(nextManifestEntries.values())
+                .sort((left, right) => left.remotePath.localeCompare(right.remotePath)),
+        };
+
+        await vscode.workspace.fs.writeFile(
+            this.getSyncManifestUri(exportRoot),
+            new TextEncoder().encode(JSON.stringify(updatedManifest, null, 2)),
+        );
+    }
+
+    private async promptForProjectSyncSelection(plan: ProjectSyncPlan, options: SyncSelectionPromptOptions) {
+        const selectableItems = this.buildSelectiveSyncQuickPickItems(plan, options.pickAllByDefault);
+        const totalSelectableChanges = selectableItems.filter((item) => item.target).length;
+        if (totalSelectableChanges === 0) {
+            this.showNoActionableSyncPlan(plan);
+            return undefined;
+        }
+
+        this.activeSyncPreviewKey = undefined;
+        const initialTarget = selectableItems.find((item) => item.target && item.picked)?.target ||
+            selectableItems.find((item) => item.target)?.target;
+        if (initialTarget) {
+            void this.showSyncPreviewDocument(plan, initialTarget);
+        }
+
+        const selectedTargets = await new Promise<SyncQuickPickTarget[] | undefined>((resolve) => {
+            const quickPick = vscode.window.createQuickPick<SyncQuickPickItem>();
+            const disposables: vscode.Disposable[] = [];
+            let settled = false;
+            let acceptedTargets: SyncQuickPickTarget[] | undefined;
+
+            const finish = (value?: SyncQuickPickTarget[]) => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                while (disposables.length > 0) {
+                    disposables.pop()?.dispose();
+                }
+                quickPick.dispose();
+                resolve(value);
+            };
+
+            quickPick.canSelectMany = true;
+            quickPick.title = options.title;
+            quickPick.placeholder = options.placeHolder;
+            quickPick.ignoreFocusOut = true;
+            quickPick.matchOnDescription = true;
+            quickPick.matchOnDetail = true;
+            quickPick.items = selectableItems;
+
+            disposables.push(
+                quickPick.onDidChangeActive((items) => {
+                    void this.showSyncPreviewDocument(plan, items[0]?.target);
+                }),
+                quickPick.onDidAccept(() => {
+                    acceptedTargets = quickPick.selectedItems
+                        .map((item) => item.target)
+                        .filter((target): target is SyncQuickPickTarget => target !== undefined);
+                    quickPick.hide();
+                }),
+                quickPick.onDidHide(() => {
+                    finish(acceptedTargets);
+                }),
+            );
+
+            quickPick.show();
+        });
+        if (!selectedTargets) {
+            return undefined;
+        }
+
+        if (selectedTargets.length === 0) {
+            vscode.window.showInformationMessage(options.emptySelectionMessage);
+            return undefined;
+        }
+
+        const selectedPlan = this.buildSelectedProjectSyncPlan(plan, selectedTargets);
+        const selectedActionableCount = selectedPlan.updates.length + selectedPlan.creates.length + selectedPlan.deletes.length;
+        if (selectedActionableCount === 0) {
+            vscode.window.showInformationMessage(options.noEffectSelectionMessage);
+            return undefined;
+        }
+
+        return {
+            selectedPlan,
+            selectedTargets,
+            totalSelectableChanges,
+        } satisfies SyncSelectionPromptResult;
+    }
+
+    private buildSyncCompletionMessage(plan: ProjectSyncPlan, selectedCount: number, totalSelectableChanges: number) {
+        const result = vscode.l10n.t(
+            'Synced {selected} reviewed change(s) across {updates} update(s), {creates} new file(s), and {deletes} delete(s).',
+            {
+                selected: selectedCount,
+                updates: plan.updates.length,
+                creates: plan.creates.length,
+                deletes: plan.deletes.length,
+            },
+        );
+        const tail = [
+            totalSelectableChanges > selectedCount ?
+                vscode.l10n.t('{count} change(s) remain only in the mirror.', {count: totalSelectableChanges - selectedCount}) :
+                '',
+            plan.conflicts.length ? vscode.l10n.t('{count} conflict(s) skipped', {count: plan.conflicts.length}) : '',
+            plan.unsupported.length ? vscode.l10n.t('{count} unsupported change(s) skipped', {count: plan.unsupported.length}) : '',
+            plan.stale.length ? vscode.l10n.t('{count} stale mirror file(s)', {count: plan.stale.length}) : '',
+        ].filter(Boolean).join(', ');
+        return tail ? `${result} ${tail}.` : result;
+    }
+
+    private async runProjectSyncReview(prepared: PreparedProjectSyncPlan, options: SyncSelectionPromptOptions) {
+        const {exportRoot, manifest, plan} = prepared;
+        const actionableCount = plan.updates.length + plan.creates.length + plan.deletes.length;
+        if (actionableCount === 0) {
+            this.showNoActionableSyncPlan(plan);
+            return;
+        }
+
+        const selection = await this.promptForProjectSyncSelection(plan, options);
+        if (!selection) {
+            return;
+        }
+
+        const confirm = options.confirmLabel;
+        const confirmation = await vscode.window.showWarningMessage(
+            vscode.l10n.t(options.confirmMessage, {
+                summary: this.buildSyncSummary(selection.selectedPlan),
+            }),
+            {modal: true},
+            confirm,
+        );
+        if (confirmation !== confirm) {
+            return;
+        }
+
+        await vscode.window.withProgress({
+            location: vscode.ProgressLocation.Notification,
+            title: options.progressTitle,
+        }, async () => {
+            await this.applyProjectSyncPlan(exportRoot, manifest, selection.selectedPlan);
+        });
+
+        vscode.window.showInformationMessage(
+            this.buildSyncCompletionMessage(
+                selection.selectedPlan,
+                selection.selectedTargets.length,
+                selection.totalSelectableChanges,
+            ),
+        );
+    }
+
+    private async syncProjectMirror() {
+        const prepared = await this.prepareProjectSyncPlan();
+        if (!prepared) {
+            return;
+        }
+
+        await this.runProjectSyncReview(prepared, {
+            title: vscode.l10n.t('Review all mirror changes'),
+            placeHolder: vscode.l10n.t('Everything starts selected. Deselect anything you do not want to sync.'),
+            confirmLabel: vscode.l10n.t('Sync Reviewed'),
+            confirmMessage: 'Sync the reviewed mirror changes back to Overleaf?\n{summary}',
+            progressTitle: vscode.l10n.t('Syncing reviewed mirror changes to Overleaf...'),
+            emptySelectionMessage: vscode.l10n.t('No reviewed mirror changes were selected for sync.'),
+            noEffectSelectionMessage: vscode.l10n.t('The reviewed selection does not change Overleaf yet.'),
+            pickAllByDefault: true,
+        });
+    }
+
+    private async reviewProjectMirrorSync() {
+        const prepared = await this.prepareProjectSyncPlan();
+        if (!prepared) {
+            return;
+        }
+
+        await this.runProjectSyncReview(prepared, {
+            title: vscode.l10n.t('Review mirror sync changes'),
+            placeHolder: vscode.l10n.t('Choose which chunks or file actions to sync to Overleaf.'),
+            confirmLabel: vscode.l10n.t('Sync Selected'),
+            confirmMessage: 'Sync the selected reviewed mirror changes back to Overleaf?\n{summary}',
+            progressTitle: vscode.l10n.t('Syncing selected reviewed mirror changes to Overleaf...'),
+            emptySelectionMessage: vscode.l10n.t('No reviewed mirror changes were selected for sync.'),
+            noEffectSelectionMessage: vscode.l10n.t('The selected reviewed chunks do not change Overleaf yet.'),
+            pickAllByDefault: false,
+        });
     }
 
     private async captureSnapshot(kind: SnapshotKind) {
@@ -519,6 +1746,10 @@ export class CodexBridgeProvider {
 
     get triggers() {
         return [
+            vscode.workspace.registerTextDocumentContentProvider(this.syncPreviewScheme, {
+                provideTextDocumentContent: (uri) => this.provideTextDocumentContent(uri),
+                onDidChange: this.syncPreviewEmitter.event,
+            }),
             vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.addFileSnapshotToCodex`, async () => {
                 await this.bridgeFile();
             }),
@@ -533,6 +1764,12 @@ export class CodexBridgeProvider {
             }),
             vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.copyProjectSnapshotPath`, async () => {
                 await this.copySnapshotPath('project');
+            }),
+            vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.syncProjectMirror`, async () => {
+                await this.syncProjectMirror();
+            }),
+            vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.reviewProjectMirrorSync`, async () => {
+                await this.reviewProjectMirrorSync();
             }),
             vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.copySelectionSnapshotPath`, async () => {
                 await this.copySnapshotPath('selection');
