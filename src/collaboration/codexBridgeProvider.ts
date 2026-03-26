@@ -1,8 +1,9 @@
 import * as crypto from 'crypto';
 import * as DiffMatchPatch from 'diff-match-patch';
+import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { ROOT_NAME } from '../consts';
+import { OUTPUT_FOLDER_NAME, ROOT_NAME } from '../consts';
 import { parseUri, VirtualFileSystem } from '../core/remoteFileSystemProvider';
 
 type ActiveTarget = {
@@ -150,6 +151,25 @@ type SyncPreviewDocument = {
     key: string,
 };
 
+type MirrorSyncMode = 'legacy' | 'auto';
+
+type PrepareProjectSyncOptions = {
+    interactive: boolean,
+    progressTitle?: string,
+};
+
+type RemoteMirrorWrite = {
+    remotePath: string,
+    content: Uint8Array,
+};
+
+type RemoteMirrorRefreshPlan = {
+    writes: RemoteMirrorWrite[],
+    deletes: string[],
+    manifest: SyncManifest,
+    conflicts: SyncIssue[],
+};
+
 export class CodexBridgeProvider {
     private readonly textExtensions = new Set([
         '.bbx', '.bib', '.bst', '.cbx', '.cfg', '.cls', '.ctx', '.csv', '.def',
@@ -160,12 +180,51 @@ export class CodexBridgeProvider {
     private readonly syncPreviewScheme = `${ROOT_NAME}-sync-preview`;
     private readonly syncPreviewContent = new Map<string, string>();
     private readonly syncPreviewEmitter = new vscode.EventEmitter<vscode.Uri>();
+    private readonly runtimeDisposables: vscode.Disposable[] = [];
     private activeSyncPreviewKey?: string;
+    private autoSyncMode?: MirrorSyncMode;
+    private autoSyncDisposables: vscode.Disposable[] = [];
+    private mirrorSyncRefreshTask?: Promise<void>;
+    private suppressMirrorSyncConfigEvents = 0;
+    private localAutoSyncTask?: NodeJS.Timeout;
+    private remoteAutoSyncTask?: NodeJS.Timeout;
+    private autoSyncQueueRunning = false;
+    private pendingAutoPush = false;
+    private pendingRemotePull = false;
+    private mutedLocalMirrorUntil = 0;
+    private mutedRemoteUntil = 0;
+    private lastAutoSyncWarning?: string;
+    private autoSyncActivityVersion = 0;
+
+    private logAutoSyncDebug(_message: string) {}
+
+    private markAutoSyncActivity() {
+        this.autoSyncActivityVersion += 1;
+    }
 
     constructor(
         private readonly vfs: VirtualFileSystem,
         private readonly context: vscode.ExtensionContext,
-    ) {}
+    ) {
+        this.runtimeDisposables.push(
+            vscode.workspace.onDidChangeConfiguration((event) => {
+                if (event.affectsConfiguration(`${ROOT_NAME}.mirrorSync.mode`) && this.suppressMirrorSyncConfigEvents === 0) {
+                    void this.queueMirrorSyncModeRefresh(false);
+                }
+            }),
+        );
+        void this.queueMirrorSyncModeRefresh(false);
+    }
+
+    dispose() {
+        this.clearAutoSyncRuntime();
+        this.localAutoSyncTask && clearTimeout(this.localAutoSyncTask);
+        this.remoteAutoSyncTask && clearTimeout(this.remoteAutoSyncTask);
+        this.syncPreviewEmitter.dispose();
+        while (this.runtimeDisposables.length > 0) {
+            this.runtimeDisposables.pop()?.dispose();
+        }
+    }
 
     private sanitizeSegment(value: string) {
         const sanitized = value
@@ -255,6 +314,321 @@ export class CodexBridgeProvider {
         return vscode.Uri.joinPath(root, 'project-export');
     }
 
+    private getMirrorSyncMode(): MirrorSyncMode {
+        const configured = vscode.workspace.getConfiguration(ROOT_NAME).get<string>('mirrorSync.mode');
+        return configured === 'auto' ? 'auto' : 'legacy';
+    }
+
+    private isAutoSyncEnabled() {
+        return this.getMirrorSyncMode() === 'auto';
+    }
+
+    private clearAutoSyncRuntime() {
+        this.localAutoSyncTask && clearTimeout(this.localAutoSyncTask);
+        this.remoteAutoSyncTask && clearTimeout(this.remoteAutoSyncTask);
+        this.localAutoSyncTask = undefined;
+        this.remoteAutoSyncTask = undefined;
+        this.pendingAutoPush = false;
+        this.pendingRemotePull = false;
+        while (this.autoSyncDisposables.length > 0) {
+            this.autoSyncDisposables.pop()?.dispose();
+        }
+    }
+
+    private muteLocalMirrorEvents(durationMs: number = 1500) {
+        this.mutedLocalMirrorUntil = Math.max(this.mutedLocalMirrorUntil, Date.now() + durationMs);
+    }
+
+    private muteRemoteEvents(durationMs: number = 2000) {
+        this.mutedRemoteUntil = Math.max(this.mutedRemoteUntil, Date.now() + durationMs);
+    }
+
+    private areLocalMirrorEventsMuted() {
+        return Date.now() < this.mutedLocalMirrorUntil;
+    }
+
+    private areRemoteEventsMuted() {
+        return Date.now() < this.mutedRemoteUntil;
+    }
+
+    private rememberAutoSyncWarning(message?: string) {
+        if (!message) {
+            this.lastAutoSyncWarning = undefined;
+            return false;
+        }
+        if (this.lastAutoSyncWarning === message) {
+            return false;
+        }
+        this.lastAutoSyncWarning = message;
+        return true;
+    }
+
+    private showAutoSyncReviewReminder(message: string) {
+        if (!this.rememberAutoSyncWarning(message)) {
+            return;
+        }
+
+        const reviewAction = vscode.l10n.t('Review Sync');
+        void vscode.window.showWarningMessage(message, reviewAction).then((selection) => {
+            if (selection !== reviewAction) {
+                return;
+            }
+            return vscode.commands.executeCommand(`${ROOT_NAME}.collaboration.reviewProjectMirrorSync`);
+        });
+    }
+
+    private reportAutoSyncError(error: unknown, context: string) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.logAutoSyncDebug(`${context} failed: ${message}`);
+        const warning = vscode.l10n.t('Auto Sync paused after an error during {context}: {message}', {
+            context,
+            message,
+        });
+        if (this.rememberAutoSyncWarning(warning)) {
+            vscode.window.showWarningMessage(warning);
+        }
+    }
+
+    private getSyncManifestMessage(plan: Pick<ProjectSyncPlan, 'conflicts' | 'unsupported' | 'stale'>) {
+        const issueParts = [
+            plan.conflicts.length ? vscode.l10n.t('{count} conflict(s)', {count: plan.conflicts.length}) : '',
+            plan.unsupported.length ? vscode.l10n.t('{count} unsupported change(s)', {count: plan.unsupported.length}) : '',
+            plan.stale.length ? vscode.l10n.t('{count} stale mirror file(s)', {count: plan.stale.length}) : '',
+        ].filter(Boolean);
+        return issueParts.length > 0 ? issueParts.join(', ') : undefined;
+    }
+
+    private getAutoSyncBlockedMessage(plan: Pick<ProjectSyncPlan, 'creates' | 'deletes' | 'conflicts' | 'unsupported' | 'stale'>) {
+        const blockedParts = [
+            plan.creates.length ? vscode.l10n.t('{count} new file(s)', {count: plan.creates.length}) : '',
+            plan.deletes.length ? vscode.l10n.t('{count} delete(s)', {count: plan.deletes.length}) : '',
+            this.getSyncManifestMessage(plan),
+        ].filter(Boolean);
+        return blockedParts.length > 0 ? blockedParts.join(', ') : undefined;
+    }
+
+    private queueMirrorSyncModeRefresh(showMessage: boolean) {
+        const previousTask = this.mirrorSyncRefreshTask ?? Promise.resolve();
+        const nextTask = previousTask
+            .catch(() => undefined)
+            .then(async () => {
+                this.logAutoSyncDebug(`refresh queued (showMessage=${showMessage})`);
+                await this.refreshMirrorSyncMode(showMessage);
+                this.logAutoSyncDebug('refresh completed');
+            });
+        this.mirrorSyncRefreshTask = nextTask
+            .finally(() => {
+                if (this.mirrorSyncRefreshTask === nextTask) {
+                    this.mirrorSyncRefreshTask = undefined;
+                }
+            });
+        return this.mirrorSyncRefreshTask;
+    }
+
+    private async refreshMirrorSyncMode(showMessage: boolean) {
+        const nextMode = this.getMirrorSyncMode();
+        this.logAutoSyncDebug(`refresh start -> ${nextMode}`);
+        if (this.autoSyncMode === nextMode && (nextMode === 'legacy' || this.autoSyncDisposables.length > 0)) {
+            this.logAutoSyncDebug('refresh skipped because runtime already matches config');
+            return;
+        }
+
+        this.clearAutoSyncRuntime();
+        this.autoSyncMode = nextMode;
+        this.rememberAutoSyncWarning(undefined);
+
+        if (nextMode === 'legacy') {
+            if (showMessage) {
+                vscode.window.showInformationMessage(
+                    vscode.l10n.t('Mirror sync mode set to Legacy review mode.'),
+                );
+            }
+            return;
+        }
+
+        try {
+            this.logAutoSyncDebug('enabling auto sync runtime');
+            await this.enableAutoSync();
+            this.logAutoSyncDebug('auto sync runtime enabled');
+            if (showMessage) {
+                vscode.window.showInformationMessage(
+                    vscode.l10n.t('Mirror sync mode set to Auto Sync. The exported project mirror now syncs automatically when it is safe.'),
+                );
+            }
+        } catch (error) {
+            this.autoSyncMode = 'legacy';
+            const message = error instanceof Error ? error.message : String(error);
+            vscode.window.showErrorMessage(
+                vscode.l10n.t('Failed to enable Overleaf auto sync: {message}', {message}),
+            );
+        }
+    }
+
+    async setMirrorSyncMode(mode: MirrorSyncMode, showMessage: boolean = false) {
+        this.logAutoSyncDebug(`setMirrorSyncMode(${mode}) start`);
+        if (this.getMirrorSyncMode() !== mode) {
+            this.suppressMirrorSyncConfigEvents += 1;
+            try {
+                await vscode.workspace.getConfiguration(ROOT_NAME).update(
+                    'mirrorSync.mode',
+                    mode,
+                    vscode.ConfigurationTarget.Global,
+                );
+            } finally {
+                this.suppressMirrorSyncConfigEvents = Math.max(0, this.suppressMirrorSyncConfigEvents - 1);
+            }
+        }
+
+        await this.queueMirrorSyncModeRefresh(showMessage);
+        this.logAutoSyncDebug(`setMirrorSyncMode(${mode}) complete`);
+        return this.getMirrorSyncMode();
+    }
+
+    private async enableAutoSync() {
+        this.logAutoSyncDebug('enableAutoSync: ensuring mirror root');
+        const exportRoot = await this.ensureProjectMirrorReadyForAutoSync();
+        this.logAutoSyncDebug(`enableAutoSync: watching ${exportRoot.fsPath}`);
+        const localWatcher = fs.watch(exportRoot.fsPath, {recursive: true}, (_eventType, changedPath) => {
+            if (this.areLocalMirrorEventsMuted()) {
+                return;
+            }
+            const nextPath = typeof changedPath === 'string' ? changedPath : '';
+            if (!nextPath || path.basename(nextPath) === this.syncManifestFileName) {
+                return;
+            }
+            this.scheduleAutoPush();
+        });
+        const remoteWatcher = vscode.workspace.createFileSystemWatcher(
+            new vscode.RelativePattern(this.vfs.origin, '**'),
+        );
+        const scheduleRemoteRefresh = (uri: vscode.Uri) => {
+            if (this.areRemoteEventsMuted() || this.isIgnoredRemoteAutoSyncUri(uri)) {
+                return;
+            }
+            this.scheduleRemotePull();
+        };
+        this.autoSyncDisposables.push(
+            new vscode.Disposable(() => localWatcher.close()),
+            remoteWatcher,
+            remoteWatcher.onDidChange((uri) => scheduleRemoteRefresh(uri)),
+            remoteWatcher.onDidCreate((uri) => scheduleRemoteRefresh(uri)),
+            remoteWatcher.onDidDelete((uri) => scheduleRemoteRefresh(uri)),
+        );
+
+        // Reconcile remote changes first, then any local mirror edits that happened while the extension was closed.
+        this.pendingRemotePull = true;
+        this.pendingAutoPush = true;
+        this.logAutoSyncDebug('enableAutoSync: processing initial queue');
+        await this.processAutoSyncQueue();
+        this.logAutoSyncDebug('enableAutoSync: initial queue finished');
+    }
+
+    private isIgnoredRemoteAutoSyncUri(uri: vscode.Uri) {
+        if (uri.scheme !== ROOT_NAME) {
+            return true;
+        }
+        const originPath = this.vfs.origin.path.endsWith('/') ? this.vfs.origin.path : `${this.vfs.origin.path}/`;
+        const relativePath = uri.path.startsWith(originPath) ? uri.path.slice(originPath.length) : uri.path.replace(/^\//, '');
+        return relativePath === OUTPUT_FOLDER_NAME || relativePath.startsWith(`${OUTPUT_FOLDER_NAME}/`);
+    }
+
+    async waitForAutoSyncIdle(timeoutMs: number = 30000) {
+        const startedAt = Date.now();
+        let stableSince: number | undefined;
+        let lastActivityVersion = this.autoSyncActivityVersion;
+        while (Date.now() - startedAt < timeoutMs) {
+            if (this.mirrorSyncRefreshTask) {
+                stableSince = undefined;
+                await Promise.race([
+                    this.mirrorSyncRefreshTask,
+                    new Promise((resolve) => setTimeout(resolve, 100)),
+                ]);
+                continue;
+            }
+            const busy = this.autoSyncQueueRunning ||
+                this.pendingAutoPush ||
+                this.pendingRemotePull ||
+                Boolean(this.localAutoSyncTask) ||
+                Boolean(this.remoteAutoSyncTask);
+            if (!busy && this.autoSyncActivityVersion === lastActivityVersion) {
+                stableSince = stableSince ?? Date.now();
+                if (Date.now() - stableSince >= 500) {
+                    return true;
+                }
+            } else {
+                stableSince = undefined;
+                lastActivityVersion = this.autoSyncActivityVersion;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new Error(vscode.l10n.t('Timed out waiting for the mirror auto sync queue to become idle.'));
+    }
+
+    private scheduleAutoPush(delayMs: number = 900) {
+        if (!this.isAutoSyncEnabled()) {
+            return;
+        }
+        this.markAutoSyncActivity();
+        this.pendingAutoPush = true;
+        this.localAutoSyncTask && clearTimeout(this.localAutoSyncTask);
+        this.localAutoSyncTask = setTimeout(() => {
+            this.localAutoSyncTask = undefined;
+            this.markAutoSyncActivity();
+            void this.processAutoSyncQueue().catch((error) => {
+                this.reportAutoSyncError(error, 'local push scheduling');
+            });
+        }, delayMs);
+    }
+
+    private scheduleRemotePull(delayMs: number = 700) {
+        if (!this.isAutoSyncEnabled()) {
+            return;
+        }
+        this.markAutoSyncActivity();
+        this.pendingRemotePull = true;
+        this.remoteAutoSyncTask && clearTimeout(this.remoteAutoSyncTask);
+        this.remoteAutoSyncTask = setTimeout(() => {
+            this.remoteAutoSyncTask = undefined;
+            this.markAutoSyncActivity();
+            void this.processAutoSyncQueue().catch((error) => {
+                this.reportAutoSyncError(error, 'remote refresh scheduling');
+            });
+        }, delayMs);
+    }
+
+    private async processAutoSyncQueue() {
+        if (this.autoSyncQueueRunning || !this.isAutoSyncEnabled()) {
+            return;
+        }
+
+        this.logAutoSyncDebug(`process queue start (remote=${this.pendingRemotePull}, push=${this.pendingAutoPush})`);
+        this.markAutoSyncActivity();
+        this.autoSyncQueueRunning = true;
+        try {
+            while (this.isAutoSyncEnabled() && (this.pendingRemotePull || this.pendingAutoPush)) {
+                if (this.pendingAutoPush) {
+                    this.pendingAutoPush = false;
+                    this.markAutoSyncActivity();
+                    this.logAutoSyncDebug('process queue: pushing local changes');
+                    await this.pushMirrorToOverleaf();
+                    continue;
+                }
+                if (this.pendingRemotePull) {
+                    this.pendingRemotePull = false;
+                    this.markAutoSyncActivity();
+                    this.logAutoSyncDebug('process queue: pulling remote changes');
+                    await this.pullMirrorFromOverleaf();
+                }
+            }
+        } catch (error) {
+            this.reportAutoSyncError(error, 'the auto sync queue');
+        } finally {
+            this.autoSyncQueueRunning = false;
+            this.markAutoSyncActivity();
+            this.logAutoSyncDebug('process queue end');
+        }
+    }
+
     private getSyncManifestUri(exportRoot: vscode.Uri) {
         return vscode.Uri.joinPath(exportRoot, this.syncManifestFileName);
     }
@@ -314,39 +688,77 @@ export class CodexBridgeProvider {
         return snapshotUri;
     }
 
+    private getErrorDetails(error: unknown) {
+        const candidate = error as {name?: string, message?: string, code?: string} | undefined;
+        return [
+            candidate?.name,
+            candidate?.code,
+            candidate?.message,
+            error instanceof Error ? error.message : '',
+            String(error || ''),
+        ].filter((part, index, parts) => Boolean(part) && parts.indexOf(part) === index).join(' ');
+    }
+
     private isJoinLeaveEpochMismatch(error: unknown) {
-        const message = error instanceof Error ? error.message : String(error || '');
+        const message = this.getErrorDetails(error);
         return message.includes('joinLeaveEpoch mismatch');
+    }
+
+    private isTransientMirrorReadError(error: unknown) {
+        const message = this.getErrorDetails(error);
+        return message.includes('joinLeaveEpoch mismatch') ||
+            message.includes('FileSystemError') ||
+            message.includes('EntryNotFound') ||
+            message.includes('Connection lost') ||
+            message.includes('Unavailable');
     }
 
     private async readRemoteFile(remotePath: string) {
         const uri = this.remotePathToUri(remotePath);
-        try {
-            return await this.vfs.openFile(uri);
-        } catch (error) {
-            if (!this.isJoinLeaveEpochMismatch(error)) {
-                throw error;
-            }
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+            try {
+                return await this.vfs.openFile(uri);
+            } catch (error) {
+                if (!this.isTransientMirrorReadError(error) || attempt >= 1) {
+                    throw error;
+                }
 
-            // Overleaf can reject a burst of fresh joinDoc calls while the project socket settles.
-            await new Promise((resolve) => setTimeout(resolve, 200));
-            return this.vfs.openFile(uri);
+                // Overleaf can briefly reject reads while the project socket settles after reconnects.
+                await new Promise((resolve) => setTimeout(resolve, 200 + (attempt * 150)));
+                await this.vfs.init().catch(() => undefined);
+            }
         }
+
+        throw new Error(vscode.l10n.t('Failed to read Overleaf file after retrying.'));
     }
 
     private async readProjectFiles() {
-        await this.vfs.init();
-        const entries = this.vfs.walk((entity) => entity._type === 'doc' || entity._type === 'file')
-            .sort((left, right) => left.path.localeCompare(right.path));
-        const files: RemoteProjectFile[] = [];
+        let lastError: unknown;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+            try {
+                await this.vfs.init();
+                const entries = this.vfs.walk((entity) => entity._type === 'doc' || entity._type === 'file')
+                    .sort((left, right) => left.path.localeCompare(right.path));
+                const files: RemoteProjectFile[] = [];
 
-        for (const entry of entries) {
-            const remotePath = entry.path;
-            const content = await this.readRemoteFile(remotePath);
-            files.push({remotePath, content, entityType: entry.entity._type as 'doc' | 'file'});
+                for (const entry of entries) {
+                    const remotePath = entry.path;
+                    const content = await this.readRemoteFile(remotePath);
+                    files.push({remotePath, content, entityType: entry.entity._type as 'doc' | 'file'});
+                }
+
+                return files;
+            } catch (error) {
+                lastError = error;
+                if (!this.isTransientMirrorReadError(error) || attempt >= 1) {
+                    throw error;
+                }
+
+                await new Promise((resolve) => setTimeout(resolve, 250 + (attempt * 150)));
+            }
         }
 
-        return files;
+        throw lastError;
     }
 
     private async writeSyncManifest(exportRoot: vscode.Uri, fileEntries: RemoteProjectFile[]) {
@@ -384,6 +796,29 @@ export class CodexBridgeProvider {
         } catch {
             return undefined;
         }
+    }
+
+    private isCurrentProjectManifest(manifest?: SyncManifest): manifest is SyncManifest {
+        return Boolean(
+            manifest &&
+            manifest.serverName === this.vfs.serverName &&
+            manifest.projectId === this.vfs.projectId,
+        );
+    }
+
+    private isMirrorMetadataUri(uri: vscode.Uri) {
+        return path.basename(uri.fsPath) === this.syncManifestFileName;
+    }
+
+    private async ensureProjectMirrorReadyForAutoSync() {
+        const exportRoot = await this.getProjectExportRoot();
+        const manifest = await this.readSyncManifest(exportRoot);
+        if (this.isCurrentProjectManifest(manifest)) {
+            return exportRoot;
+        }
+
+        const exported = await this.exportProjectFiles();
+        return exported.rootUri;
     }
 
     private async listLocalMirrorFiles(exportRoot: vscode.Uri) {
@@ -605,6 +1040,8 @@ export class CodexBridgeProvider {
 
     private async exportProjectFiles() {
         const exportRoot = await this.getProjectExportRoot();
+        this.logAutoSyncDebug(`exportProjectFiles -> ${exportRoot.fsPath}`);
+        this.muteLocalMirrorEvents();
         try {
             await vscode.workspace.fs.delete(exportRoot, {recursive: true, useTrash: false});
         } catch {
@@ -646,14 +1083,249 @@ export class CodexBridgeProvider {
     }
 
     private async createTextDocument(remotePath: string, content: Uint8Array) {
+        this.logAutoSyncDebug(`createTextDocument start ${remotePath}`);
         const normalizedContent = this.normalizeDocContent(content);
         const uri = this.remotePathToUri(remotePath);
         await this.ensureRemoteDirectory(remotePath);
+        this.logAutoSyncDebug(`createTextDocument ensured directory ${remotePath}`);
         await this.vfs.writeFile(uri, new Uint8Array(), true, false);
+        this.logAutoSyncDebug(`createTextDocument created empty doc ${remotePath}`);
         if (normalizedContent.length > 0) {
             await this.readRemoteFile(remotePath);
+            this.logAutoSyncDebug(`createTextDocument reloaded doc ${remotePath}`);
             await this.vfs.writeFile(uri, normalizedContent, false, true);
+            this.logAutoSyncDebug(`createTextDocument wrote content ${remotePath}`);
         }
+    }
+
+    private async writeMirrorFile(exportRoot: vscode.Uri, remotePath: string, content: Uint8Array) {
+        const remoteSegments = remotePath.split('/').filter(Boolean);
+        const parentUri = remoteSegments.length > 1 ?
+            vscode.Uri.joinPath(exportRoot, ...remoteSegments.slice(0, -1)) :
+            exportRoot;
+        await vscode.workspace.fs.createDirectory(parentUri);
+        await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(exportRoot, ...remoteSegments), content);
+    }
+
+    private async deleteMirrorFile(exportRoot: vscode.Uri, remotePath: string) {
+        const remoteSegments = remotePath.split('/').filter(Boolean);
+        await vscode.workspace.fs.delete(vscode.Uri.joinPath(exportRoot, ...remoteSegments), {recursive: false, useTrash: false});
+    }
+
+    private async buildRemoteMirrorRefreshPlan(exportRoot: vscode.Uri, manifest: SyncManifest) {
+        const remoteFiles = await this.readProjectFiles();
+        const localFiles = await this.listLocalMirrorFiles(exportRoot);
+        const remoteByPath = new Map(remoteFiles.map((entry) => [entry.remotePath, entry]));
+        const localByPath = new Map(localFiles.map((entry) => [entry.remotePath, entry]));
+        const nextManifestEntries = new Map(manifest.files.map((entry) => [entry.remotePath, entry]));
+        const writes: RemoteMirrorWrite[] = [];
+        const deletes: string[] = [];
+        const conflicts: SyncIssue[] = [];
+
+        for (const remoteFile of remoteFiles) {
+            const manifestEntry = nextManifestEntries.get(remoteFile.remotePath);
+            const localFile = localByPath.get(remoteFile.remotePath);
+            const remoteEntry = {
+                remotePath: remoteFile.remotePath,
+                entityType: remoteFile.entityType,
+                text: this.isTextDocCandidate(remoteFile.remotePath, remoteFile.content),
+                hash: this.hashContent(remoteFile.content, remoteFile.entityType),
+            } satisfies SyncManifestEntry;
+
+            if (!manifestEntry) {
+                if (!localFile) {
+                    writes.push({
+                        remotePath: remoteFile.remotePath,
+                        content: remoteFile.content,
+                    });
+                    nextManifestEntries.set(remoteFile.remotePath, remoteEntry);
+                    continue;
+                }
+
+                const localHash = this.hashContent(localFile.content, remoteFile.entityType);
+                if (localHash === remoteEntry.hash) {
+                    nextManifestEntries.set(remoteFile.remotePath, remoteEntry);
+                    continue;
+                }
+
+                conflicts.push({
+                    remotePath: remoteFile.remotePath,
+                    reason: vscode.l10n.t('A new Overleaf file conflicts with a different local mirror file.'),
+                });
+                continue;
+            }
+
+            if (manifestEntry.entityType === remoteEntry.entityType && manifestEntry.hash === remoteEntry.hash) {
+                continue;
+            }
+
+            if (!localFile) {
+                conflicts.push({
+                    remotePath: remoteFile.remotePath,
+                    reason: vscode.l10n.t('Overleaf changed this file, but the local mirror deleted it.'),
+                });
+                continue;
+            }
+
+            const localHash = this.hashContent(localFile.content, manifestEntry.entityType);
+            if (manifestEntry.entityType === remoteEntry.entityType && localHash === remoteEntry.hash) {
+                nextManifestEntries.set(remoteFile.remotePath, remoteEntry);
+                continue;
+            }
+
+            if (manifestEntry.entityType === remoteEntry.entityType && localHash === manifestEntry.hash) {
+                writes.push({
+                    remotePath: remoteFile.remotePath,
+                    content: remoteFile.content,
+                });
+                nextManifestEntries.set(remoteFile.remotePath, remoteEntry);
+                continue;
+            }
+
+            conflicts.push({
+                remotePath: remoteFile.remotePath,
+                reason: vscode.l10n.t('Both Overleaf and the local mirror changed this file since the last sync.'),
+            });
+        }
+
+        for (const manifestEntry of manifest.files) {
+            if (remoteByPath.has(manifestEntry.remotePath)) {
+                continue;
+            }
+
+            const localFile = localByPath.get(manifestEntry.remotePath);
+            if (!localFile) {
+                nextManifestEntries.delete(manifestEntry.remotePath);
+                continue;
+            }
+
+            const localHash = this.hashContent(localFile.content, manifestEntry.entityType);
+            if (localHash === manifestEntry.hash) {
+                deletes.push(manifestEntry.remotePath);
+                nextManifestEntries.delete(manifestEntry.remotePath);
+                continue;
+            }
+
+            conflicts.push({
+                remotePath: manifestEntry.remotePath,
+                reason: vscode.l10n.t('Overleaf deleted this file, but the local mirror changed it since the last sync.'),
+            });
+        }
+
+        return {
+            writes,
+            deletes,
+            conflicts,
+            manifest: {
+                ...manifest,
+                projectName: this.vfs.projectName,
+                updatedAt: new Date().toISOString(),
+                files: Array.from(nextManifestEntries.values())
+                    .sort((left, right) => left.remotePath.localeCompare(right.remotePath)),
+            },
+        } satisfies RemoteMirrorRefreshPlan;
+    }
+
+    private async applyRemoteMirrorRefreshPlan(exportRoot: vscode.Uri, plan: RemoteMirrorRefreshPlan) {
+        this.muteLocalMirrorEvents();
+        for (const write of plan.writes) {
+            await this.writeMirrorFile(exportRoot, write.remotePath, write.content);
+        }
+        for (const remotePath of plan.deletes) {
+            await this.deleteMirrorFile(exportRoot, remotePath);
+        }
+        await vscode.workspace.fs.writeFile(
+            this.getSyncManifestUri(exportRoot),
+            new TextEncoder().encode(JSON.stringify(plan.manifest, null, 2)),
+        );
+    }
+
+    private async pullMirrorFromOverleaf() {
+        this.logAutoSyncDebug('pullMirrorFromOverleaf start');
+        const prepared = await this.prepareProjectSyncPlan({
+            interactive: false,
+        });
+        if (!prepared) {
+            this.logAutoSyncDebug('pullMirrorFromOverleaf skipped (no prepared plan)');
+            return;
+        }
+
+        const remotePlan = await this.buildRemoteMirrorRefreshPlan(prepared.exportRoot, prepared.manifest);
+        this.logAutoSyncDebug(`pullMirrorFromOverleaf plan writes=${remotePlan.writes.length} deletes=${remotePlan.deletes.length} conflicts=${remotePlan.conflicts.length}`);
+        if (remotePlan.writes.length === 0 && remotePlan.deletes.length === 0) {
+            if (remotePlan.conflicts.length > 0) {
+                const warning = vscode.l10n.t(
+                    'Auto Sync could not apply some Overleaf changes to the local mirror: {issues}',
+                    {issues: remotePlan.conflicts.map((item) => path.posix.basename(item.remotePath)).slice(0, 3).join(', ')},
+                );
+                this.showAutoSyncReviewReminder(warning);
+            }
+            return;
+        }
+
+        await this.applyRemoteMirrorRefreshPlan(prepared.exportRoot, remotePlan);
+        this.logAutoSyncDebug('pullMirrorFromOverleaf applied remote refresh');
+        if (remotePlan.conflicts.length > 0) {
+            const warning = vscode.l10n.t(
+                'Auto Sync refreshed the local mirror, but some Overleaf changes still need manual review: {issues}',
+                {issues: remotePlan.conflicts.map((item) => path.posix.basename(item.remotePath)).slice(0, 3).join(', ')},
+            );
+            this.showAutoSyncReviewReminder(warning);
+        } else {
+            this.rememberAutoSyncWarning(undefined);
+        }
+    }
+
+    private async refreshProjectMirrorFromOverleaf() {
+        const exportRoot = await this.ensureProjectMirrorReadyForAutoSync();
+        const manifest = await this.readSyncManifest(exportRoot);
+        if (!this.isCurrentProjectManifest(manifest)) {
+            vscode.window.showErrorMessage(
+                vscode.l10n.t('Failed to prepare the local mirror for this Overleaf project.'),
+            );
+            return;
+        }
+
+        const remotePlan = await vscode.window.withProgress({
+            location: vscode.ProgressLocation.Notification,
+            title: vscode.l10n.t('Refreshing project mirror from Overleaf...'),
+        }, async () => this.buildRemoteMirrorRefreshPlan(exportRoot, manifest));
+
+        if (remotePlan.writes.length === 0 && remotePlan.deletes.length === 0) {
+            if (remotePlan.conflicts.length > 0) {
+                vscode.window.showWarningMessage(
+                    vscode.l10n.t(
+                        'The local mirror could not safely refresh some Overleaf changes: {issues}',
+                        {issues: remotePlan.conflicts.map((item) => path.posix.basename(item.remotePath)).slice(0, 3).join(', ')},
+                    ),
+                );
+                return;
+            }
+
+            vscode.window.showInformationMessage(
+                vscode.l10n.t('The local project mirror is already up to date.'),
+            );
+            return;
+        }
+
+        await this.applyRemoteMirrorRefreshPlan(exportRoot, remotePlan);
+        const refreshedItems = remotePlan.writes.length + remotePlan.deletes.length;
+        if (remotePlan.conflicts.length > 0) {
+            vscode.window.showWarningMessage(
+                vscode.l10n.t(
+                    'Refreshed {count} mirror change(s) from Overleaf, but some files still need manual review: {issues}',
+                    {
+                        count: refreshedItems,
+                        issues: remotePlan.conflicts.map((item) => path.posix.basename(item.remotePath)).slice(0, 3).join(', '),
+                    },
+                ),
+            );
+            return;
+        }
+
+        vscode.window.showInformationMessage(
+            vscode.l10n.t('Refreshed {count} mirror change(s) from Overleaf.', {count: refreshedItems}),
+        );
     }
 
     private previewLines(text: string, maxLines: number, fromEnd: boolean = false) {
@@ -1146,38 +1818,93 @@ export class CodexBridgeProvider {
         return selectedPlan;
     }
 
-    private async prepareProjectSyncPlan() {
+    private async prepareProjectSyncPlan(options: PrepareProjectSyncOptions = { interactive: true, progressTitle: vscode.l10n.t('Planning mirror sync...') }) {
+        this.logAutoSyncDebug(`prepareProjectSyncPlan start (interactive=${options.interactive})`);
         const dirtyDocuments = this.getDirtyOverleafDocuments();
         if (dirtyDocuments.length > 0) {
-            const examples = dirtyDocuments.slice(0, 3).map((document) => path.posix.basename(document.uri.path)).join(', ');
-            vscode.window.showErrorMessage(
-                vscode.l10n.t('Save or revert open Overleaf editors before syncing the mirror: {examples}', {examples}),
-            );
+            if (options.interactive) {
+                const examples = dirtyDocuments.slice(0, 3).map((document) => path.posix.basename(document.uri.path)).join(', ');
+                vscode.window.showErrorMessage(
+                    vscode.l10n.t('Save or revert open Overleaf editors before syncing the mirror: {examples}', {examples}),
+                );
+            }
             return undefined;
         }
 
         const exportRoot = await this.getProjectExportRoot();
         const manifest = await this.readSyncManifest(exportRoot);
-        if (!manifest) {
-            vscode.window.showErrorMessage(
-                vscode.l10n.t('Export Project once to create the mirror. After that, Review Sync can run directly in later sessions.'),
-            );
+        if (!this.isCurrentProjectManifest(manifest)) {
+            if (options.interactive) {
+                vscode.window.showErrorMessage(
+                    vscode.l10n.t('Export Project once to create the mirror. After that, Review Sync can run directly in later sessions.'),
+                );
+            }
             return undefined;
         }
+        const currentManifest = manifest;
 
-        if (manifest.serverName !== this.vfs.serverName || manifest.projectId !== this.vfs.projectId) {
-            vscode.window.showErrorMessage(
-                vscode.l10n.t('This mirror belongs to a different Overleaf project. Export this project again before syncing.'),
-            );
-            return undefined;
+        const plan = options.progressTitle ?
+            await vscode.window.withProgress({
+                location: vscode.ProgressLocation.Notification,
+                title: options.progressTitle,
+            }, async () => this.buildProjectSyncPlan(exportRoot, currentManifest)) :
+            await this.buildProjectSyncPlan(exportRoot, currentManifest);
+
+        this.logAutoSyncDebug(`prepareProjectSyncPlan done (updates=${plan.updates.length}, creates=${plan.creates.length}, deletes=${plan.deletes.length}, stale=${plan.stale.length}, conflicts=${plan.conflicts.length})`);
+        return {exportRoot, manifest: currentManifest, plan} satisfies PreparedProjectSyncPlan;
+    }
+
+    private async pushMirrorToOverleaf() {
+        this.logAutoSyncDebug('pushMirrorToOverleaf start');
+        const prepared = await this.prepareProjectSyncPlan({
+            interactive: false,
+        });
+        if (!prepared) {
+            this.logAutoSyncDebug('pushMirrorToOverleaf skipped (no prepared plan)');
+            return;
         }
 
-        const plan = await vscode.window.withProgress({
-            location: vscode.ProgressLocation.Notification,
-            title: vscode.l10n.t('Planning mirror sync...'),
-        }, async () => this.buildProjectSyncPlan(exportRoot, manifest));
+        const {exportRoot, manifest, plan} = prepared;
+        const autoPlan: ProjectSyncPlan = {
+            ...plan,
+            creates: [],
+            deletes: [],
+        };
+        const actionableCount = autoPlan.updates.length;
+        const blockedMessage = this.getAutoSyncBlockedMessage(plan);
+        this.logAutoSyncDebug(`pushMirrorToOverleaf plan actionable=${actionableCount} blocked=${blockedMessage || 'none'}`);
+        if (actionableCount === 0) {
+            if (blockedMessage) {
+                // New files and other non-safe edits can trigger several duplicate fs.watch events in a burst.
+                this.muteLocalMirrorEvents();
+                const warning = vscode.l10n.t(
+                    'Auto Sync only pushes safe in-place text edits. Review + Sync is still required for: {issues}',
+                    {issues: blockedMessage},
+                );
+                this.showAutoSyncReviewReminder(warning);
+            } else {
+                this.rememberAutoSyncWarning(undefined);
+            }
+            return;
+        }
 
-        return {exportRoot, manifest, plan} satisfies PreparedProjectSyncPlan;
+        this.muteLocalMirrorEvents();
+        this.muteRemoteEvents();
+        await this.applyProjectSyncPlan(exportRoot, manifest, autoPlan);
+        this.pendingRemotePull = false;
+        this.remoteAutoSyncTask && clearTimeout(this.remoteAutoSyncTask);
+        this.remoteAutoSyncTask = undefined;
+        this.logAutoSyncDebug('pushMirrorToOverleaf applied plan');
+
+        if (blockedMessage) {
+            this.muteLocalMirrorEvents();
+            const warning = vscode.l10n.t('Auto Sync pushed the safe text edits, but some mirror changes still need Review + Sync: {issues}', {
+                issues: blockedMessage,
+            });
+            this.showAutoSyncReviewReminder(warning);
+        } else {
+            this.rememberAutoSyncWarning(undefined);
+        }
     }
 
     private showNoActionableSyncPlan(plan: ProjectSyncPlan) {
@@ -1387,6 +2114,7 @@ export class CodexBridgeProvider {
     }
 
     private async applyProjectSyncPlan(exportRoot: vscode.Uri, manifest: SyncManifest, plan: ProjectSyncPlan) {
+        this.logAutoSyncDebug(`applyProjectSyncPlan start (updates=${plan.updates.length}, creates=${plan.creates.length}, deletes=${plan.deletes.length})`);
         const nextManifestEntries = new Map(manifest.files.map((entry) => [entry.remotePath, entry]));
 
         for (const entry of plan.alreadyCurrent) {
@@ -1395,6 +2123,7 @@ export class CodexBridgeProvider {
 
         for (const update of plan.updates) {
             const uri = this.remotePathToUri(update.remotePath);
+            this.logAutoSyncDebug(`applyProjectSyncPlan update ${update.remotePath}`);
             await this.vfs.writeFile(uri, update.content, false, true);
             nextManifestEntries.set(update.remotePath, {
                 remotePath: update.remotePath,
@@ -1405,6 +2134,7 @@ export class CodexBridgeProvider {
         }
 
         for (const create of plan.creates) {
+            this.logAutoSyncDebug(`applyProjectSyncPlan create ${create.remotePath}`);
             await this.createTextDocument(create.remotePath, create.content);
             nextManifestEntries.set(create.remotePath, {
                 remotePath: create.remotePath,
@@ -1415,6 +2145,7 @@ export class CodexBridgeProvider {
         }
 
         for (const deletion of plan.deletes) {
+            this.logAutoSyncDebug(`applyProjectSyncPlan delete ${deletion.remotePath}`);
             await vscode.workspace.fs.delete(this.remotePathToUri(deletion.remotePath), {recursive: true, useTrash: false});
             nextManifestEntries.delete(deletion.remotePath);
         }
@@ -1431,6 +2162,7 @@ export class CodexBridgeProvider {
             this.getSyncManifestUri(exportRoot),
             new TextEncoder().encode(JSON.stringify(updatedManifest, null, 2)),
         );
+        this.logAutoSyncDebug('applyProjectSyncPlan wrote updated manifest');
     }
 
     private async promptForProjectSyncSelection(plan: ProjectSyncPlan, options: SyncSelectionPromptOptions) {
@@ -1638,12 +2370,22 @@ export class CodexBridgeProvider {
 
     private async copySnapshotPath(kind: SnapshotKind) {
         if (kind === 'project') {
-            const exported = await this.exportProjectFiles();
+            const autoSyncEnabled = this.isAutoSyncEnabled();
+            const exported = autoSyncEnabled ?
+                {
+                    rootUri: await this.ensureProjectMirrorReadyForAutoSync(),
+                    fileCount: (await this.readProjectFiles()).length,
+                } :
+                await this.exportProjectFiles();
             await vscode.env.clipboard.writeText(exported.rootUri.fsPath);
             vscode.window.showInformationMessage(
-                vscode.l10n.t('Exported the Overleaf project and copied its local folder path: {projectName}', {
-                    projectName: this.vfs.projectName,
-                }),
+                autoSyncEnabled ?
+                    vscode.l10n.t('Readied the Overleaf project mirror and copied its local folder path: {projectName}', {
+                        projectName: this.vfs.projectName,
+                    }) :
+                    vscode.l10n.t('Exported the Overleaf project and copied its local folder path: {projectName}', {
+                        projectName: this.vfs.projectName,
+                    }),
             );
             return;
         }
@@ -1744,8 +2486,36 @@ export class CodexBridgeProvider {
         }
     }
 
+    private async configureMirrorSyncMode() {
+        const currentMode = this.getMirrorSyncMode();
+        const selection = await vscode.window.showQuickPick([
+            {
+                label: vscode.l10n.t('Legacy review sync'),
+                description: currentMode === 'legacy' ? vscode.l10n.t('Current') : undefined,
+                detail: vscode.l10n.t('Keep the existing reviewed sync flow. Changes only go to Overleaf after you open Review + Sync All or Review Sync.'),
+                mode: 'legacy' as MirrorSyncMode,
+            },
+            {
+                label: vscode.l10n.t('Auto Sync (experimental)'),
+                description: currentMode === 'auto' ? vscode.l10n.t('Current') : undefined,
+                detail: vscode.l10n.t('Keep the exported project mirror in sync automatically when the extension can do so safely.'),
+                mode: 'auto' as MirrorSyncMode,
+            },
+        ], {
+            title: vscode.l10n.t('Mirror Sync Mode'),
+            placeHolder: vscode.l10n.t('Choose how the local project mirror syncs with Overleaf.'),
+            ignoreFocusOut: true,
+        });
+        if (!selection) {
+            return;
+        }
+
+        await this.setMirrorSyncMode(selection.mode, true);
+    }
+
     get triggers() {
         return [
+            new vscode.Disposable(() => this.dispose()),
             vscode.workspace.registerTextDocumentContentProvider(this.syncPreviewScheme, {
                 provideTextDocumentContent: (uri) => this.provideTextDocumentContent(uri),
                 onDidChange: this.syncPreviewEmitter.event,
@@ -1773,6 +2543,12 @@ export class CodexBridgeProvider {
             }),
             vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.copySelectionSnapshotPath`, async () => {
                 await this.copySnapshotPath('selection');
+            }),
+            vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.configureMirrorSyncMode`, async () => {
+                await this.configureMirrorSyncMode();
+            }),
+            vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.refreshProjectMirrorFromOverleaf`, async () => {
+                await this.refreshProjectMirrorFromOverleaf();
             }),
         ];
     }

@@ -605,6 +605,13 @@ export class VirtualFileSystem extends vscode.Disposable {
             }
         }
         if (res && res._type) {
+            if (res._type === 'doc' && content.length === 0) {
+                const doc = res as DocumentEntity;
+                doc.version = doc.version ?? 0;
+                doc.lastVersion = doc.lastVersion ?? 0;
+                doc.remoteCache = doc.remoteCache ?? '';
+                doc.localCache = doc.localCache ?? '';
+            }
             this.insertEntity(parentFolder, res._type, res);
             this.notify([
                 {type: vscode.FileChangeType.Created, uri: uri},

@@ -657,6 +657,10 @@ function getBridgeProvider() {
     return harness.vfs.clientManagerItem?.manager?.codexBridge;
 }
 
+function getMirrorSyncMode() {
+    return vscode.workspace.getConfiguration(ROOT_NAME).get('mirrorSync.mode', 'legacy');
+}
+
 async function getProjectExportRootPath() {
     const bridge = getBridgeProvider();
     if (!bridge) {
@@ -665,6 +669,35 @@ async function getProjectExportRootPath() {
 
     const exportRoot = await bridge.getProjectExportRoot();
     return exportRoot.fsPath;
+}
+
+async function waitForMirrorFile(payload) {
+    const exportRoot = await getProjectExportRootPath();
+    const relativePath = payload.relativePath ||
+        (payload.remotePath ? payload.remotePath.replace(/^\//, '').split('/').join(path.sep) : undefined);
+    if (!relativePath) {
+        throw new Error('relativePath or remotePath is required');
+    }
+
+    const fullPath = path.join(exportRoot, relativePath);
+    return waitFor(() => {
+        const exists = fs.existsSync(fullPath);
+        if (payload.exists === false) {
+            return !exists ? { fullPath, exists: false } : undefined;
+        }
+        if (!exists) {
+            return undefined;
+        }
+
+        const content = fs.readFileSync(fullPath, 'utf8');
+        if (payload.includes && !content.includes(payload.includes)) {
+            return undefined;
+        }
+        if (payload.excludes && content.includes(payload.excludes)) {
+            return undefined;
+        }
+        return { fullPath, exists: true, content };
+    }, payload.description || `mirror file ${relativePath}`, payload.timeoutMs || 30000);
 }
 
 async function withPromptResponse(response, callback) {
@@ -701,6 +734,33 @@ async function withWarningSelection(targetLabel, callback) {
     try {
         vscode.window.showWarningMessage = replacement;
         return await callback();
+    } finally {
+        vscode.window.showWarningMessage = original;
+    }
+}
+
+async function withCapturedWarningSelection(targetLabel, callback, options = {}) {
+    const original = vscode.window.showWarningMessage;
+    const captures = [];
+    const replacement = async (message, ...args) => {
+        const items = args.filter((item) => typeof item === 'string' || (item && typeof item.title === 'string'));
+        const labels = items.map((item) => typeof item === 'string' ? item : item.title);
+        const selected = items.find((item) => typeof item === 'string' ? item === targetLabel : item.title === targetLabel);
+        captures.push({
+            message,
+            items: labels,
+            selected: selected ? (typeof selected === 'string' ? selected : selected.title) : undefined,
+        });
+        if (selected) {
+            return selected;
+        }
+        return options.fallback === 'first' ? items[0] : undefined;
+    };
+
+    try {
+        vscode.window.showWarningMessage = replacement;
+        const result = await callback(captures);
+        return { result, captures };
     } finally {
         vscode.window.showWarningMessage = original;
     }
@@ -1017,8 +1077,175 @@ async function invokeAction(action, payload = {}) {
             return {
                 clipboard: await vscode.env.clipboard.readText(),
                 exportRoot: await getProjectExportRootPath(),
+                mode: getMirrorSyncMode(),
                 files: getBridgeSnapshotFiles(),
                 selection: getSelectionInfo(),
+            };
+        }
+        case 'setMirrorSyncMode': {
+            const bridge = getBridgeProvider();
+            if (bridge?.setMirrorSyncMode) {
+                await bridge.setMirrorSyncMode(payload.mode, false);
+            } else {
+                await vscode.workspace.getConfiguration(ROOT_NAME).update(
+                    'mirrorSync.mode',
+                    payload.mode,
+                    vscode.ConfigurationTarget.Global,
+                );
+            }
+            await sleep(payload.mode === 'auto' ? 750 : 500);
+            return {
+                mode: getMirrorSyncMode(),
+                exportRoot: await getProjectExportRootPath(),
+            };
+        }
+        case 'waitForAutoSyncIdle': {
+            const bridge = getBridgeProvider();
+            if (!bridge?.waitForAutoSyncIdle) {
+                await sleep(Math.min(payload.timeoutMs || 45000, 1500));
+                return {
+                    mode: getMirrorSyncMode(),
+                    exportRoot: await getProjectExportRootPath(),
+                };
+            }
+            await Promise.race([
+                bridge.waitForAutoSyncIdle(payload.timeoutMs || 45000),
+                sleep(Math.min(payload.timeoutMs || 45000, 5000)),
+            ]);
+            return {
+                mode: getMirrorSyncMode(),
+                exportRoot: await getProjectExportRootPath(),
+            };
+        }
+        case 'waitForMirrorFile': {
+            return waitForMirrorFile(payload);
+        }
+        case 'triggerUnsafeAutoSyncReviewPrompt': {
+            const bridge = getBridgeProvider();
+            if (!bridge) {
+                throw new Error('Codex bridge provider is unavailable');
+            }
+            const exportRoot = await getProjectExportRootPath();
+            const warningAction = payload.warningAction || 'Review Sync';
+            const warningPath = payload.remotePath || '/codex-auto-review-warning.tex';
+            const warningMatch = payload.warningIncludes || 'Review + Sync';
+            const reviewSyncCommand = `${ROOT_NAME}.collaboration.reviewProjectMirrorSync`;
+            const originalExecuteCommand = vscode.commands.executeCommand;
+            const originalPrepareProjectSyncPlan = bridge.prepareProjectSyncPlan;
+            let capture;
+            let reviewCommandInvoked = false;
+
+            try {
+                vscode.commands.executeCommand = async (command, ...args) => {
+                    if (command === reviewSyncCommand) {
+                        reviewCommandInvoked = true;
+                        return undefined;
+                    }
+                    return originalExecuteCommand.call(vscode.commands, command, ...args);
+                };
+                bridge.prepareProjectSyncPlan = async () => ({
+                    exportRoot: vscode.Uri.file(exportRoot),
+                    manifest: {
+                        version: 1,
+                        serverName: SERVER_NAME,
+                        projectId: PROJECT_ID,
+                        projectName: 'smoke-project',
+                        updatedAt: new Date().toISOString(),
+                        files: [],
+                    },
+                    plan: {
+                        updates: [],
+                        creates: [{
+                            remotePath: warningPath,
+                            content: new TextEncoder().encode(payload.content || '% simulated unsafe auto-sync change\n'),
+                            hash: 'simulated-create-hash',
+                        }],
+                        deletes: [],
+                        alreadyCurrent: [],
+                        conflicts: [],
+                        unsupported: [],
+                        stale: [],
+                        unchangedCount: 0,
+                    },
+                });
+                await withCapturedWarningSelection(
+                    warningAction,
+                    async (captures) => {
+                        await bridge.pushMirrorToOverleaf();
+                        capture = await waitFor(
+                            () => captures.find((item) => (
+                                typeof item.message === 'string' &&
+                                item.message.includes(warningMatch)
+                            )),
+                            `auto sync warning mentioning ${warningMatch}`,
+                            payload.timeoutMs || 45000,
+                            100,
+                        );
+                        await waitFor(
+                            () => reviewCommandInvoked,
+                            'auto sync review command invocation',
+                            payload.timeoutMs || 45000,
+                            100,
+                        );
+                    },
+                    { fallback: 'undefined' },
+                );
+            } finally {
+                bridge.prepareProjectSyncPlan = originalPrepareProjectSyncPlan;
+                vscode.commands.executeCommand = originalExecuteCommand;
+            }
+
+            return {
+                exportRoot,
+                remotePath: warningPath,
+                warning: capture?.message,
+                actions: capture?.items || [],
+                selectedAction: capture?.selected,
+                reviewCommandInvoked,
+            };
+        }
+        case 'writeRemoteTextFile': {
+            const remotePath = payload.remotePath;
+            if (!remotePath) {
+                throw new Error('remotePath is required');
+            }
+            const uri = harness.vfs.pathToUri(...remotePath.split('/').filter(Boolean));
+            let exists = true;
+            try {
+                await vscode.workspace.fs.stat(uri);
+            } catch {
+                exists = false;
+            }
+            await harness.vfs.writeFile(
+                uri,
+                new TextEncoder().encode(payload.content || ''),
+                !exists,
+                true,
+            );
+            await sleep(500);
+            return {
+                docs: listProjectDocs(),
+            };
+        }
+        case 'deleteRemoteTextFile': {
+            const remotePath = payload.remotePath;
+            if (!remotePath) {
+                throw new Error('remotePath is required');
+            }
+            await vscode.workspace.fs.delete(
+                harness.vfs.pathToUri(...remotePath.split('/').filter(Boolean)),
+                { recursive: false, useTrash: false },
+            );
+            await sleep(500);
+            return {
+                docs: listProjectDocs(),
+            };
+        }
+        case 'refreshProjectMirrorFromOverleaf': {
+            await vscode.commands.executeCommand(`${ROOT_NAME}.collaboration.refreshProjectMirrorFromOverleaf`);
+            await sleep(500);
+            return {
+                exportRoot: await getProjectExportRootPath(),
             };
         }
         case 'syncProjectMirror': {

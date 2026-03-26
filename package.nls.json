@@ -61,6 +61,8 @@
     "commands.collaboration.copyProjectSnapshotPath.title": "Export Project",
     "commands.collaboration.syncProjectMirror.title": "Review + Sync All",
     "commands.collaboration.reviewProjectMirrorSync.title": "Review Sync",
+    "commands.collaboration.configureMirrorSyncMode.title": "Mirror Sync Mode...",
+    "commands.collaboration.refreshProjectMirrorFromOverleaf.title": "Refresh Project Mirror",
     "commands.collaboration.copySelectionSnapshotPath.title": "Copy Selection Snapshot",
     "commands.collaboration.addFileSnapshotToCodex.title": "Add Snapshot to Codex",
     "commands.collaboration.addProjectSnapshotToCodex.title": "Add Project to Codex",
@@ -75,6 +77,7 @@
     "configuration.invisibleMode.historyRefreshInterval.markdownDescription": "The interval (in seconds) to refresh the project history in invisible mode, which is used to update the file changes, collaborator status, etc.",
     "configuration.invisibleMode.chatMessageRefreshInterval.markdownDescription": "The interval (in seconds) to refresh the chat messages in invisible mode.",
     "configuration.invisibleMode.inactiveTimeout.markdownDescription": "The timeout (in seconds) to mark a online Collaborator as inactivate in invisible mode.",
+    "configuration.mirrorSync.mode.markdownDescription": "Choose whether the exported project mirror stays on the existing reviewed sync flow (`legacy`) or automatically syncs with Overleaf when it is safe (`auto`).",
     "configuration.formatWithLineBreak.enabled.markdownDescription": "Enable line breaks when formatting.",
 
     "views.overleaf-workshop.projectManager.name": "Hosts",

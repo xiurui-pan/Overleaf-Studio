@@ -456,6 +456,18 @@
         "icon": "$(list-selection)",
         "enablement": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
         "category": "%extension.displayName%"
+      },
+      {
+        "command": "overleaf-workshop.collaboration.configureMirrorSyncMode",
+        "title": "%commands.collaboration.configureMirrorSyncMode.title%",
+        "enablement": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
+        "category": "%extension.displayName%"
+      },
+      {
+        "command": "overleaf-workshop.collaboration.refreshProjectMirrorFromOverleaf",
+        "title": "%commands.collaboration.refreshProjectMirrorFromOverleaf.title%",
+        "enablement": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
+        "category": "%extension.displayName%"
       }
     ],
     "keybindings": [
@@ -561,6 +573,16 @@
           "minimum": 10,
           "maximum": 3600,
           "markdownDescription": "%configuration.invisibleMode.inactiveTimeout.markdownDescription%"
+        },
+        "overleaf-workshop.mirrorSync.mode": {
+          "type": "string",
+          "default": "legacy",
+          "scope": "machine",
+          "enum": [
+            "legacy",
+            "auto"
+          ],
+          "markdownDescription": "%configuration.mirrorSync.mode.markdownDescription%"
         },
         "overleaf-workshop.formatWithLineBreak.enabled": {
           "type": "boolean",

@@ -54,6 +54,13 @@ When you open a remote Overleaf `.tex` file, the editor toolbar exposes three pr
 - **Review + Sync All**: open a review picker with all detected mirror changes preselected, then sync only after confirmation.
 - **Review Sync**: open the same review picker with nothing preselected so you can approve chunks one by one.
 
+The command palette also exposes **Mirror Sync Mode...** so you can choose how that mirror behaves:
+
+- **Legacy review sync**: keep the existing reviewed workflow. Mirror changes only go back to Overleaf after you approve them in **Review + Sync All** or **Review Sync**.
+- **Auto Sync (experimental)**: automatically keep the existing local mirror in step with safe in-place text edits from both sides. New files, deletes, conflicts, and other non-safe cases still stay on the reviewed sync flow.
+
+There is also a command-palette action named **Refresh Project Mirror** if you want to force a safe pull from Overleaf into the local mirror without re-exporting the whole project.
+
 While browsing sync chunks, a larger live diff preview opens beside the picker so you can inspect the exact change before you approve it.
 For more details, see [docs/wiki.md](./docs/wiki.md#review-panel-and-comments) and [docs/wiki.md](./docs/wiki.md#ai-bridge-and-reviewed-mirror-sync).
 

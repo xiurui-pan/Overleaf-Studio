@@ -1,0 +1,537 @@
+const fs = require('fs');
+const http = require('http');
+const os = require('os');
+const path = require('path');
+const { spawn, spawnSync } = require('child_process');
+
+const repoRoot = path.resolve(__dirname, '..', '..');
+const projectId = process.env.OVERLEAF_PROJECT_ID;
+const projectUrl = `https://www.overleaf.com/project/${projectId}`;
+const cookieHeaderFromEnv = process.env.OVERLEAF_COOKIE_HEADER;
+const browserSession = process.env.OVERLEAF_BROWSER_SESSION || 'overleaf';
+const reviewHostPort = Number(process.env.REVIEW_HOST_PORT || '43192');
+const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+const scratchParent = process.env.REVIEW_SCRATCH_PARENT || (
+    process.env.SystemDrive ? `${process.env.SystemDrive}\\` : os.tmpdir()
+);
+const extensionAliasRoot = process.env.REVIEW_EXTENSION_ALIAS_ROOT || path.join(scratchParent, 'ow-review-auto-sync', 'extension-src');
+const pwcliPath = process.env.PWCLI_PATH || path.join(
+    codexHome,
+    'skills',
+    'overleaf-browser-collab',
+    'scripts',
+    'pwcli.ps1',
+);
+const vscodeExecutablePath = process.env.VSCODE_EXECUTABLE_PATH || path.join(
+    process.env.LOCALAPPDATA || '',
+    'Programs',
+    'Microsoft VS Code',
+    'Code.exe',
+);
+
+function log(message) {
+    process.stdout.write(`${message}\n`);
+}
+
+function assertCondition(condition, message) {
+    if (!condition) {
+        throw new Error(message);
+    }
+}
+
+function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function jsQuoted(value) {
+    const encoded = Array.from(value).map((char) => {
+        const code = char.codePointAt(0);
+        if (
+            (code >= 48 && code <= 57) ||
+            (code >= 65 && code <= 90) ||
+            (code >= 97 && code <= 122) ||
+            '-._/:[] '.includes(char)
+        ) {
+            return char;
+        }
+        if (code <= 0xff) {
+            return `\\x${code.toString(16).padStart(2, '0')}`;
+        }
+        return `\\u${code.toString(16).padStart(4, '0')}`;
+    }).join('');
+
+    return `"${encoded}"`;
+}
+
+function parseSnapshotPath(output) {
+    const match = output.match(/\[Snapshot\]\(([^)]+)\)/);
+    assertCondition(match, `Failed to parse snapshot path from output:\n${output}`);
+    return path.resolve(repoRoot, match[1].replace(/\\/g, '/'));
+}
+
+function runPowerShellFile(scriptPath, args, options = {}) {
+    const result = spawnSync(
+        'powershell.exe',
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, ...args],
+        {
+            cwd: repoRoot,
+            encoding: 'utf8',
+            maxBuffer: 20 * 1024 * 1024,
+            ...options,
+        },
+    );
+
+    if (result.error) {
+        throw result.error;
+    }
+
+    const combined = `${result.stdout || ''}${result.stderr || ''}`;
+    if (result.status !== 0) {
+        throw new Error(`Command failed (${scriptPath} ${args.join(' ')}):\n${combined}`);
+    }
+
+    return combined;
+}
+
+function runPwcli(args) {
+    return runPowerShellFile(pwcliPath, args);
+}
+
+function runBrowserCode(source) {
+    const normalized = source.replace(/\r?\n\s*/g, ' ').trim();
+    const result = spawnSync(
+        'npx',
+        ['--yes', '--package', '@playwright/cli', 'playwright-cli', '--session', browserSession, 'run-code', normalized],
+        {
+            cwd: repoRoot,
+            encoding: 'utf8',
+            maxBuffer: 20 * 1024 * 1024,
+        },
+    );
+    if (result.error) {
+        throw result.error;
+    }
+    const combined = `${result.stdout || ''}${result.stderr || ''}`;
+    if (result.status !== 0) {
+        throw new Error(`Command failed (run-code):\n${combined}`);
+    }
+    return combined;
+}
+
+function parseRunCodeResult(output) {
+    const match = output.match(/### Result\r?\n([\s\S]*?)(?:\r?\n### |\s*$)/);
+    assertCondition(match, `Failed to parse Playwright result from output:\n${output}`);
+    return JSON.parse(match[1].trim());
+}
+
+function runBrowserJson(body) {
+    const output = runBrowserCode(`async function(page) { return await (async function() { ${body} })(); }`);
+    return parseRunCodeResult(output);
+}
+
+function browserGetCookieHeader() {
+    const output = runBrowserCode(
+        `async function(page) {
+            const header = (await page.context().cookies())
+                .filter((cookie) => cookie.domain.includes('overleaf.com'))
+                .map((cookie) => cookie.name + '=' + cookie.value)
+                .join('; ');
+            return {
+                cookieHeader: header,
+                title: await page.title(),
+                url: page.url(),
+            };
+        }`,
+    );
+    return parseRunCodeResult(output);
+}
+
+function browserSnapshot() {
+    const output = runPwcli(['--session', browserSession, 'snapshot']);
+    const snapshotPath = parseSnapshotPath(output);
+    const snapshotText = fs.readFileSync(snapshotPath, 'utf8');
+    return { output, snapshotPath, snapshotText };
+}
+
+function getSnapshotLines(snapshotText) {
+    return snapshotText.split(/\r?\n/);
+}
+
+function getLineRef(line) {
+    const match = line.match(/\[ref=(e\d+)\]/);
+    return match ? match[1] : undefined;
+}
+
+function findRefInSnapshot(snapshotText, predicate) {
+    const line = getSnapshotLines(snapshotText).find(predicate);
+    const ref = line && getLineRef(line);
+    assertCondition(ref, `Failed to find a snapshot ref for predicate ${predicate.toString()}`);
+    return ref;
+}
+
+function tryFindRefInSnapshot(snapshotText, predicate) {
+    const line = getSnapshotLines(snapshotText).find(predicate);
+    return line ? getLineRef(line) : undefined;
+}
+
+function browserResetToReviewPanel() {
+    runBrowserCode(
+        `async function(page) {
+            await page.goto(${jsQuoted(projectUrl)});
+            await page.waitForLoadState(${jsQuoted('domcontentloaded')});
+            await page.waitForTimeout(1500);
+        }`,
+    );
+    let snapshot = browserSnapshot();
+    const reviewPanelRef = findRefInSnapshot(
+        snapshot.snapshotText,
+        (line) => line.includes('tab "Review panel"'),
+    );
+    runPwcli(['--session', browserSession, 'click', reviewPanelRef]);
+    snapshot = browserSnapshot();
+
+    const showPanelRef = tryFindRefInSnapshot(
+        snapshot.snapshotText,
+        (line) => line.includes('button "Click to show the panel"'),
+    );
+    if (showPanelRef) {
+        runPwcli(['--session', browserSession, 'click', showPanelRef]);
+        snapshot = browserSnapshot();
+    }
+
+    const overviewRef = tryFindRefInSnapshot(
+        snapshot.snapshotText,
+        (line) => line.includes('tab "Overview"'),
+    );
+    if (overviewRef) {
+        runPwcli(['--session', browserSession, 'click', overviewRef]);
+    }
+}
+
+function browserClickThread(text) {
+    const snapshot = browserSnapshot();
+    const ref = tryFindRefInSnapshot(
+        snapshot.snapshotText,
+        (line) => line.includes('button "') && line.includes(text),
+    );
+    if (!ref) {
+        return false;
+    }
+    runPwcli(['--session', browserSession, 'click', ref]);
+    return true;
+}
+
+function browserOpenProject() {
+    runPwcli(['--session', browserSession, 'open', projectUrl, '--browser', 'chrome', '--headed', '--persistent']);
+}
+
+function browserFileState(fileName, openFile = true) {
+    return runBrowserJson(`
+        await page.goto(${jsQuoted(projectUrl)});
+        await page.waitForLoadState('domcontentloaded');
+        await page.waitForTimeout(1500);
+
+        const fileTreeTab = page.getByText('File tree', { exact: true }).first();
+        if (await fileTreeTab.count()) {
+            await fileTreeTab.click({ timeout: 30000 });
+            await page.waitForTimeout(500);
+        }
+
+        const fileName = ${jsQuoted(fileName)};
+        const fileMatches = page.getByText(fileName, { exact: true });
+        const visibleIndices = [];
+        for (let index = 0; index < await fileMatches.count(); index += 1) {
+            const candidate = fileMatches.nth(index);
+            if (await candidate.isVisible()) {
+                visibleIndices.push(index);
+            }
+        }
+        const visibleCount = visibleIndices.length;
+
+        let clicked = false;
+        if (${openFile ? 'true' : 'false'} && visibleCount > 0) {
+            const locator = fileMatches.nth(visibleIndices[0]);
+            await locator.scrollIntoViewIfNeeded();
+            await locator.click({ timeout: 30000 });
+            clicked = true;
+            await page.waitForTimeout(1200);
+        }
+
+        const bodyText = await page.evaluate(() => document.body.innerText);
+        return { fileVisible: visibleCount > 0, clicked, bodyText };
+    `);
+}
+
+async function waitForBrowserState(getter, predicate, description, timeoutMs = 30000) {
+    const startedAt = Date.now();
+    let lastState;
+    while (Date.now() - startedAt < timeoutMs) {
+        lastState = getter();
+        if (predicate(lastState)) {
+            return lastState;
+        }
+        await sleep(1000);
+    }
+
+    throw new Error(`Timed out waiting for browser state: ${description}\nLast state: ${JSON.stringify(lastState)}`);
+}
+
+function requestJson(pathname, payload) {
+    return new Promise((resolve, reject) => {
+        const request = http.request(
+            {
+                agent: false,
+                hostname: '127.0.0.1',
+                port: reviewHostPort,
+                method: 'POST',
+                path: pathname,
+                headers: {
+                    'Content-Type': 'application/json',
+                },
+            },
+            (response) => {
+                const chunks = [];
+                response.on('data', (chunk) => chunks.push(chunk));
+                response.on('end', () => {
+                    const raw = Buffer.concat(chunks).toString('utf8');
+                    const body = raw ? JSON.parse(raw) : {};
+                    if (response.statusCode !== 200 || body.ok === false) {
+                        reject(new Error(body.error || raw || `Request failed with status ${response.statusCode}`));
+                        return;
+                    }
+                    resolve(body.data);
+                });
+            },
+        );
+
+        request.on('error', reject);
+        request.write(JSON.stringify(payload));
+        request.end();
+    });
+}
+
+async function invokeHost(action, payload = {}) {
+    log(`[project-auto-sync] host -> ${action}`);
+    const result = await requestJson('/invoke', { action, payload });
+    log(`[project-auto-sync] host <- ${action}`);
+    return result;
+}
+
+async function waitForHostReady(timeoutMs = 120000) {
+    const startedAt = Date.now();
+    while (Date.now() - startedAt < timeoutMs) {
+        try {
+            const ready = await new Promise((resolve, reject) => {
+                const request = http.request(
+                    {
+                        agent: false,
+                        hostname: '127.0.0.1',
+                        port: reviewHostPort,
+                        method: 'GET',
+                        path: '/health',
+                    },
+                    (response) => {
+                        const chunks = [];
+                        response.on('data', (chunk) => chunks.push(chunk));
+                        response.on('end', () => {
+                            const raw = Buffer.concat(chunks).toString('utf8');
+                            const body = raw ? JSON.parse(raw) : {};
+                            resolve(response.statusCode === 200 && body.ok === true);
+                        });
+                    },
+                );
+                request.on('error', reject);
+                request.end();
+            });
+
+            if (ready) {
+                return;
+            }
+        } catch {
+            // Keep polling while the host starts.
+        }
+
+        await sleep(1000);
+    }
+
+    throw new Error('Timed out waiting for the VS Code bridge host to start');
+}
+
+function ensureExtensionAlias() {
+    fs.mkdirSync(path.dirname(extensionAliasRoot), { recursive: true });
+    if (fs.existsSync(extensionAliasRoot)) {
+        return;
+    }
+    fs.symlinkSync(repoRoot, extensionAliasRoot, 'junction');
+}
+
+async function main() {
+    assertCondition(projectId, 'OVERLEAF_PROJECT_ID is required');
+
+    ensureExtensionAlias();
+    browserOpenProject();
+    const browserIdentity = cookieHeaderFromEnv ?
+        { cookieHeader: cookieHeaderFromEnv, source: 'env' } :
+        browserGetCookieHeader();
+    assertCondition(browserIdentity.cookieHeader.includes('overleaf_session2='), 'Expected an Overleaf session cookie');
+
+    const hostProcess = spawn(
+        process.execPath,
+        [path.join(__dirname, 'startHost.cjs')],
+        {
+            cwd: repoRoot,
+            env: {
+                ...process.env,
+                OVERLEAF_PROJECT_ID: projectId,
+                OVERLEAF_COOKIE_HEADER: browserIdentity.cookieHeader,
+                REVIEW_HOST_PORT: String(reviewHostPort),
+                REVIEW_EXTENSION_ROOT: extensionAliasRoot,
+                VSCODE_EXECUTABLE_PATH: vscodeExecutablePath,
+            },
+            stdio: 'inherit',
+        },
+    );
+
+    let exportRoot;
+    let originalCvContent;
+    let baselineThread;
+    const cvRemotePath = '/CV.tex';
+    const cvFileName = 'CV.tex';
+    let cvPath;
+
+    const cleanup = async () => {
+        try {
+            if (exportRoot && cvPath && originalCvContent !== undefined) {
+                fs.writeFileSync(cvPath, originalCvContent, 'utf8');
+                await sleep(3000);
+            }
+            await invokeHost('setMirrorSyncMode', { mode: 'legacy', timeoutMs: 15000 }).catch(() => undefined);
+        } finally {
+            try {
+                await invokeHost('shutdown');
+            } catch (_error) {
+                // The host may already be gone.
+            }
+
+            if (!hostProcess.killed) {
+                hostProcess.kill();
+            }
+        }
+    };
+
+    try {
+        await waitForHostReady();
+
+        const modeResult = await invokeHost('setMirrorSyncMode', { mode: 'auto', timeoutMs: 60000 });
+        assertCondition(modeResult.mode === 'auto', 'Failed to switch the extension to auto sync mode');
+        exportRoot = modeResult.exportRoot;
+        assertCondition(exportRoot && fs.existsSync(exportRoot), 'Project mirror folder was not created');
+
+        const stamp = new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14);
+        const localMarker = `% [codex-auto-sync 2026-03-26 ${stamp}] local-update`;
+        const remoteMarker = `% [codex-auto-sync 2026-03-26 ${stamp}] remote-update`;
+        cvPath = path.join(exportRoot, cvFileName);
+        originalCvContent = fs.readFileSync(cvPath, 'utf8');
+
+        fs.writeFileSync(cvPath, `${localMarker}\n${originalCvContent}`, 'utf8');
+        await sleep(2500);
+
+        let browserState = await waitForBrowserState(
+            () => browserFileState(cvFileName, true),
+            (state) => state.fileVisible && state.bodyText.includes(localMarker),
+            'auto sync update in browser',
+            60000,
+        );
+        assertCondition(browserState.bodyText.includes(localMarker), 'Browser editor did not show the auto-synced local file update');
+
+        baselineThread = (await invokeHost('baseline')).thread;
+        assertCondition(baselineThread && baselineThread.docPath === '/CV.tex', 'Failed to resolve the baseline review thread');
+
+        const shiftedThreadResult = await invokeHost('openThread', { threadId: baselineThread.threadId });
+        assertCondition(
+            shiftedThreadResult.selection && shiftedThreadResult.selection.selectedText === baselineThread.quotedText,
+            'Extension could not reopen the baseline review thread after auto sync moved CV.tex',
+        );
+
+        await waitForBrowserState(
+            () => {
+                browserResetToReviewPanel();
+                browserClickThread('Xiurui Pan');
+                return browserSnapshot();
+            },
+            (snapshot) => snapshot.snapshotText.includes(baselineThread.quotedText),
+            'baseline review highlight after auto sync',
+            60000,
+        );
+
+        await invokeHost('writeRemoteTextFile', {
+            remotePath: cvRemotePath,
+            content: `${remoteMarker}\n${originalCvContent}`,
+        });
+        const mirrorFile = await invokeHost('waitForMirrorFile', {
+            remotePath: cvRemotePath,
+            includes: remoteMarker,
+            excludes: localMarker,
+            timeoutMs: 60000,
+            description: 'mirror file remote auto refresh',
+        });
+        assertCondition(mirrorFile.content.includes(remoteMarker), 'Local mirror did not receive the remote auto-refresh update');
+
+        browserState = await waitForBrowserState(
+            () => browserFileState(cvFileName, true),
+            (state) => state.fileVisible && state.bodyText.includes(remoteMarker) && !state.bodyText.includes(localMarker),
+            'remote update reflected in browser and local mirror',
+            60000,
+        );
+        assertCondition(browserState.bodyText.includes(remoteMarker), 'Browser editor did not show the remote update after auto refresh');
+
+        const unsafeTempFileName = `codex-auto-review-${stamp}.tex`;
+        const unsafePromptResult = await invokeHost('triggerUnsafeAutoSyncReviewPrompt', {
+            relativePath: unsafeTempFileName,
+            content: `% [codex-auto-sync 2026-03-26 ${stamp}] unsafe-new-file\n`,
+            warningIncludes: 'Review + Sync',
+            warningAction: 'Review Sync',
+            timeoutMs: 60000,
+        });
+        assertCondition(
+            typeof unsafePromptResult.warning === 'string' &&
+            unsafePromptResult.warning.includes('Auto Sync'),
+            'Unsafe auto-sync change did not raise an auto-sync review warning',
+        );
+        assertCondition(
+            Array.isArray(unsafePromptResult.actions) && unsafePromptResult.actions.includes('Review Sync'),
+            'Unsafe auto-sync warning did not offer the Review Sync action',
+        );
+
+        const unsafeBrowserState = await waitForBrowserState(
+            () => browserFileState(unsafeTempFileName, false),
+            (state) => !state.fileVisible,
+            'unsafe auto-sync file remains local only',
+            30000,
+        );
+        assertCondition(!unsafeBrowserState.fileVisible, 'Unsafe auto-sync file should not be pushed to Overleaf automatically');
+
+        const outputDir = path.join(repoRoot, 'output', 'review-smoke');
+        fs.mkdirSync(outputDir, { recursive: true });
+        fs.writeFileSync(path.join(outputDir, 'project-mirror-auto-sync-report.json'), JSON.stringify({
+            projectId,
+            exportRoot,
+            debugFile: cvRemotePath,
+            localMarker,
+            remoteMarker,
+            unsafeReviewWarning: unsafePromptResult.warning,
+            unsafeReviewAction: unsafePromptResult.actions,
+            reviewThreadId: baselineThread.threadId,
+            reviewQuotedText: baselineThread.quotedText,
+            status: 'passed',
+        }, null, 2), 'utf8');
+        log('[project-auto-sync] auto mirror sync verification passed');
+    } finally {
+        await cleanup();
+    }
+}
+
+main().catch((error) => {
+    console.error(error);
+    process.exit(1);
+});

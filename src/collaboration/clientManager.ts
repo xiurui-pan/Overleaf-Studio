@@ -64,6 +64,25 @@ export class ClientManager {
     private readonly reviewPanel: ReviewPanelProvider;
     private readonly codexBridge: CodexBridgeProvider;
 
+    private tryResolveById(entityId?: string) {
+        if (!entityId) {
+            return undefined;
+        }
+        try {
+            return this.vfs._resolveById(entityId);
+        } catch {
+            return undefined;
+        }
+    }
+
+    private async tryResolveUri(uri: vscode.Uri) {
+        try {
+            return await this.vfs._resolveUri(uri);
+        } catch {
+            return undefined;
+        }
+    }
+
     constructor(
         private readonly vfs: VirtualFileSystem,
         private readonly context: vscode.ExtensionContext,
@@ -122,7 +141,7 @@ export class ClientManager {
             const selectedUser = await vscode.window.showQuickPick(
                 Object.keys(this.onlineUsers).map(clientId => {
                     const user = this.onlineUsers[clientId];
-                    const docPath = user.doc_id ? this.vfs._resolveById(user.doc_id)?.path.slice(1) : undefined;
+                    const docPath = this.tryResolveById(user.doc_id)?.path.slice(1);
                     const cursorInfo = user.row ? vscode.l10n.t('At {docPath}, Line {row}', {docPath, row:user.row+1}) : undefined;
 
                     return {
@@ -140,7 +159,7 @@ export class ClientManager {
         }
 
         const user = this.onlineUsers[id];
-        const docPath = this.vfs._resolveById(user.doc_id)?.path;
+        const docPath = this.tryResolveById(user.doc_id)?.path;
         if (docPath === undefined) { return; }
 
         const uri = (vscode.workspace.workspaceFolders?.[0].uri.scheme===ROOT_NAME) ?
@@ -155,7 +174,7 @@ export class ClientManager {
 
     private refreshDecorations(visibleTextEditors: readonly vscode.TextEditor[]) {
         Object.values(this.onlineUsers).forEach(async user => {
-            const docPath = this.vfs._resolveById(user.doc_id)?.path;
+            const docPath = this.tryResolveById(user.doc_id)?.path;
             if (docPath === undefined) { return; }
 
             const uri = (vscode.workspace.workspaceFolders?.[0].uri.scheme===ROOT_NAME) ?
@@ -188,7 +207,7 @@ export class ClientManager {
 
         const selection = this.onlineUsers[clientId].selection;
         // remove decoration
-        const oldDoc = this.vfs._resolveById(this.onlineUsers[clientId]?.doc_id);
+        const oldDoc = this.tryResolveById(this.onlineUsers[clientId]?.doc_id);
         if (oldDoc && oldDoc.fileEntity._id !== docId && selection) {
             const oldUri = (vscode.workspace.workspaceFolders?.[0].uri.scheme===ROOT_NAME) ?
                         this.vfs.pathToUri(oldDoc.path) : await LocalReplicaSCMProvider.pathToUri(oldDoc.path);
@@ -198,7 +217,7 @@ export class ClientManager {
         }
 
         // update decoration
-        const newDoc = this.vfs._resolveById(docId);
+        const newDoc = this.tryResolveById(docId);
         if (newDoc === undefined) { return; }
         const newUri = (vscode.workspace.workspaceFolders?.[0].uri.scheme===ROOT_NAME) ?
                     this.vfs.pathToUri(newDoc.path) : await LocalReplicaSCMProvider.pathToUri(newDoc.path);
@@ -234,7 +253,7 @@ export class ClientManager {
     }
 
     private async removePosition(clientId:string) {
-        const doc = this.vfs._resolveById(this.onlineUsers[clientId]?.doc_id);
+        const doc = this.tryResolveById(this.onlineUsers[clientId]?.doc_id);
         if (doc === undefined) { return; }
         // const uri = this.vfs.pathToUri(doc.path);
         const uri = (vscode.workspace.workspaceFolders?.[0].uri.scheme===ROOT_NAME) ?
@@ -295,7 +314,7 @@ export class ClientManager {
 
                             const jumpArgs = JSON.stringify([user.id]);
                             const jumpCommandUri = vscode.Uri.parse(`command:${ROOT_NAME}.collaboration.jumpToUser?${encodeURIComponent(jumpArgs)}`);
-                            const docPath = user.doc_id ? this.vfs._resolveById(user.doc_id)?.path.slice(1) : undefined;
+                            const docPath = this.tryResolveById(user.doc_id)?.path.slice(1);
                             const cursorInfo = user.row ? ` at <a href="${jumpCommandUri}">${docPath}#L${user.row+1}</a>` : '';
                 
                             const since_last_update = user.last_updated_at ? formatTime(Date.now() - user.last_updated_at) : '';
@@ -403,7 +422,7 @@ export class ClientManager {
                     }
                 }
 
-                const doc = uri && await this.vfs._resolveUri(uri);
+                const doc = uri && await this.tryResolveUri(uri);
                 const docId = doc?.fileEntity?._id;
                 if (docId) {
                     this.socket.updatePosition(docId, e.selections[0].active.line, e.selections[0].active.character);

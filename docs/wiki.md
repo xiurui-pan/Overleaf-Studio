@@ -351,6 +351,21 @@ There are two sync commands on the editor toolbar for remote Overleaf files:
 
 Both commands require review before syncing. There is no direct one-click sync path that skips the review picker.
 
+#### Mirror Sync Mode
+
+Use **Mirror Sync Mode...** from the command palette to switch how the exported project mirror behaves:
+
+- **Legacy review sync**: the default reviewed workflow. Mirror changes only go back to Overleaf after you confirm them in **Review + Sync All** or **Review Sync**.
+- **Auto Sync (experimental)**: safe in-place edits on existing text documents are synced automatically in both directions between Overleaf and the local mirror. New files, deletions, conflicts, stale files, and other unsupported cases stay on the reviewed workflow and show a warning instead of syncing automatically.
+
+#### Refresh the Mirror Without Re-exporting
+
+Use **Refresh Project Mirror** from the command palette when you want to force a safe local refresh from Overleaf without replacing the whole mirror folder.
+
+- If the project has never been mirrored on this machine, the extension prepares the mirror first.
+- If the mirror already exists, only safe remote changes are pulled into the local mirror.
+- Conflicts or unsafe cases stay untouched locally and are reported instead of being overwritten.
+
 #### Live Diff Preview
 
 While the review picker is open, the active chunk opens a larger diff preview beside the picker.

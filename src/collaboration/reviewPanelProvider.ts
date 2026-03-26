@@ -438,8 +438,27 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
             .sort((left, right) => this.getDocumentLabel(left).localeCompare(this.getDocumentLabel(right)));
     }
 
+    private tryResolveById(docId?: string) {
+        if (!docId) {
+            return undefined;
+        }
+        try {
+            return this.vfs._resolveById(docId);
+        } catch {
+            return undefined;
+        }
+    }
+
+    private async tryResolveUri(uri: vscode.Uri) {
+        try {
+            return await this.vfs._resolveUri(uri);
+        } catch {
+            return undefined;
+        }
+    }
+
     private getDocumentLabel(docId: string) {
-        return this.vfs._resolveById(docId)?.path.slice(1) || docId;
+        return this.tryResolveById(docId)?.path.slice(1) || docId;
     }
 
     private getComments(docId: string, resolved: boolean) {
@@ -523,11 +542,11 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
         if (uri.scheme === 'file') {
             const path = await LocalReplicaSCMProvider.uriToPath(uri);
             if (!path) {
-                return this.vfs._resolveUri(uri);
+                return await this.tryResolveUri(uri) || {};
             }
             uri = this.vfs.pathToUri(path);
         }
-        return this.vfs._resolveUri(uri);
+        return await this.tryResolveUri(uri) || {};
     }
 
     private resolveCommentLocation(
@@ -539,7 +558,7 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
     }
 
     private async resolveDocUri(docId: string) {
-        const docPath = this.vfs._resolveById(docId)?.path;
+        const docPath = this.tryResolveById(docId)?.path;
         if (!docPath) {
             return undefined;
         }
@@ -778,9 +797,9 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
             return;
         }
 
-        const resolved = await this.vfs._resolveUri(editor.document.uri);
-        const doc = resolved.fileEntity as DocumentEntity | undefined;
-        if (resolved.fileType !== 'doc' || !doc?._id) {
+        const resolved = await this.tryResolveUri(editor.document.uri);
+        const doc = resolved?.fileEntity as DocumentEntity | undefined;
+        if (resolved?.fileType !== 'doc' || !doc?._id) {
             return;
         }
 
