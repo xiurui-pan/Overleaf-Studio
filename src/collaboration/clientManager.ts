@@ -5,6 +5,8 @@ import { SocketIOAPI, UpdateUserSchema } from '../api/socketio';
 import { VirtualFileSystem } from '../core/remoteFileSystemProvider';
 import { ChatViewProvider } from './chatViewProvider';
 import { LocalReplicaSCMProvider } from '../scm/localReplicaSCM';
+import { ReviewPanelProvider } from './reviewPanelProvider';
+import { CodexBridgeProvider } from './codexBridgeProvider';
 
 interface ExtendedUpdateUserSchema extends UpdateUserSchema {
     selection?: {
@@ -59,6 +61,8 @@ export class ClientManager {
     private readonly onlineUsers: {[K:string]:ExtendedUpdateUserSchema} = {};
     private connectedFlag: boolean = true;
     private readonly chatViewer: ChatViewProvider;
+    private readonly reviewPanel: ReviewPanelProvider;
+    private readonly codexBridge: CodexBridgeProvider;
 
     constructor(
         private readonly vfs: VirtualFileSystem,
@@ -101,6 +105,8 @@ export class ClientManager {
         });
 
         this.chatViewer = new ChatViewProvider(this.vfs, this.publicId, this.context.extensionUri, this.socket);
+        this.reviewPanel = new ReviewPanelProvider(this.vfs, this.context, this.socket);
+        this.codexBridge = new CodexBridgeProvider(this.vfs, this.context);
         this.status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 0);
         this.updateStatus();
     }
@@ -162,6 +168,9 @@ export class ClientManager {
 
     private async updatePosition(clientId:string, docId: string, row: number, column: number, details?:UpdateUserSchema) {
         if (clientId === this.publicId) { return; }
+        if (!Number.isFinite(row) || !Number.isFinite(column) || row < 0 || column < 0) {
+            return;
+        }
 
         // update record
         if (this.onlineUsers[clientId]===undefined) {
@@ -376,6 +385,10 @@ export class ClientManager {
             }),
             // register chat view provider
             ...this.chatViewer.triggers,
+            // register review panel provider
+            ...this.reviewPanel.triggers,
+            // register read-only bridge commands
+            ...this.codexBridge.triggers,
             // update this client's position
             vscode.window.onDidChangeTextEditorSelection(async e => {
                 if (e.kind===undefined) { return; }

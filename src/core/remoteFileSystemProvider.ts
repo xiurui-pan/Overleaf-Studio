@@ -8,7 +8,13 @@ import { GlobalStateManager } from '../utils/globalStateManager';
 import { ClientManager } from '../collaboration/clientManager';
 import { EventBus } from '../utils/eventBus';
 import { SCMCollectionProvider } from '../scm/scmCollectionProvider';
-import { ExtendedBaseAPI, ProjectLinkedFileProvider, UrlLinkedFileProvider } from '../api/extendedBase';
+import {
+    CommentThreadSchema,
+    DocumentRangesSchema,
+    ExtendedBaseAPI,
+    ProjectLinkedFileProvider,
+    UrlLinkedFileProvider
+} from '../api/extendedBase';
 
 const __OUTPUTS_ID = `${ROOT_NAME}-outputs`;
 
@@ -104,6 +110,23 @@ export function parseUri(uri: vscode.Uri) {
     const pathParts = _pathParts.splice(2);
     const identifier = `${userId}/${projectId}/${projectName}`;
     return {userId, projectId, serverName, projectName, identifier, pathParts};
+}
+
+// Overleaf review threads use ObjectId-like identifiers.
+export function generateTrackId(date: number = 0, offset: number = 1) {
+    const pid = Math.floor(Math.random() * 32767).toString(16);
+    const machine = Math.floor(Math.random() * 16777216).toString(16);
+    const timestamp = Math.floor((date || Date.now()) / 1000).toString(16);
+    const prefix = '00000000'.substr(0, 8 - timestamp.length) +
+        timestamp +
+        '000000'.substr(0, 6 - machine.length) +
+        machine +
+        '0000'.substr(0, 4 - pid.length) +
+        pid;
+    if (offset === 0) {
+        return prefix;
+    }
+    return prefix + offset.toString().padStart(6, '0');
 }
 
 export class VirtualFileSystem extends vscode.Disposable {
@@ -1176,6 +1199,87 @@ export class VirtualFileSystem extends vscode.Disposable {
         const identity = await GlobalStateManager.authenticate(this.context, this.serverName);
         const res = await this.api.downloadZipOfVersion(identity, this.projectId, version);
         return res.content;
+    }
+
+    async getAllDocumentReviews(): Promise<{ranges: {[docId: string]: DocumentRangesSchema}, threads: {[threadId: string]: CommentThreadSchema}} | undefined> {
+        const identity = await GlobalStateManager.authenticate(this.context, this.serverName);
+        const rangesRes = await (this.api as ExtendedBaseAPI).getAllDocumentRanges(identity, this.projectId);
+        if (rangesRes.type !== 'success') {
+            return undefined;
+        }
+
+        const threadsRes = await (this.api as ExtendedBaseAPI).getAllCommentThreads(identity, this.projectId);
+        if (threadsRes.type !== 'success') {
+            return undefined;
+        }
+
+        for (const [docId, range] of Object.entries(rangesRes.ranges)) {
+            range.comments = (range.comments || []).filter((comment) => {
+                const thread = threadsRes.threads[comment.op.t];
+                if (!thread) {
+                    return false;
+                }
+                comment.thread = thread;
+                thread.doc_id = docId;
+                return true;
+            });
+        }
+
+        return {
+            ranges: rangesRes.ranges,
+            threads: threadsRes.threads,
+        };
+    }
+
+    async resolveCommentThread(docId: string, threadId: string) {
+        const identity = await GlobalStateManager.authenticate(this.context, this.serverName);
+        const res = await (this.api as ExtendedBaseAPI).resolveCommentThread(identity, this.projectId, docId, threadId);
+        return res.type === 'success';
+    }
+
+    async reopenResolvedCommentThread(docId: string, threadId: string) {
+        const identity = await GlobalStateManager.authenticate(this.context, this.serverName);
+        const res = await (this.api as ExtendedBaseAPI).reopenResolvedCommentThread(identity, this.projectId, docId, threadId);
+        return res.type === 'success';
+    }
+
+    async deleteResolvedCommentThread(docId: string, threadId: string) {
+        const identity = await GlobalStateManager.authenticate(this.context, this.serverName);
+        const res = await (this.api as ExtendedBaseAPI).deleteResolvedCommentThread(identity, this.projectId, docId, threadId);
+        return res.type === 'success';
+    }
+
+    async createCommentThread(docId: string, threadId: string, quotedPosition: number, quotedText: string, content: string) {
+        const doc = this._resolveById(docId)?.fileEntity as DocumentEntity | undefined;
+        if (doc?.version === undefined) {
+            return false;
+        }
+
+        await this.socket.applyOtUpdate(docId, {
+            doc: docId,
+            v: doc.version,
+            op: [{c: quotedText, p: quotedPosition, t: threadId}],
+        });
+
+        return this.postCommentThreadMessage(threadId, content);
+    }
+
+    async postCommentThreadMessage(threadId: string, content: string) {
+        const identity = await GlobalStateManager.authenticate(this.context, this.serverName);
+        const res = await (this.api as ExtendedBaseAPI).postCommentThreadMessage(identity, this.projectId, threadId, content);
+        return res.type === 'success';
+    }
+
+    async editCommentThreadMessage(threadId: string, messageId: string, content: string) {
+        const identity = await GlobalStateManager.authenticate(this.context, this.serverName);
+        const res = await (this.api as ExtendedBaseAPI).editCommentThreadMessage(identity, this.projectId, threadId, messageId, content);
+        return res.type === 'success';
+    }
+
+    async deleteCommentThreadMessage(threadId: string, messageId: string) {
+        const identity = await GlobalStateManager.authenticate(this.context, this.serverName);
+        const res = await (this.api as ExtendedBaseAPI).deleteCommentThreadMessage(identity, this.projectId, threadId, messageId);
+        return res.type === 'success';
     }
 
     async getMessages() {

@@ -9,6 +9,9 @@ docs/**
 **/.eslintrc.json
 **/*.map
 **/*.ts
+.playwright-cli/**
+output/**
+scripts/review-smoke/**
 
 data/vendor/**
 !data/vendor/LICENSE*

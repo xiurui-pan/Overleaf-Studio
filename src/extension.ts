@@ -8,9 +8,24 @@ import { CompileManager } from './compile/compileManager';
 import { LangIntellisenseProvider } from './intellisense';
 import { LocalReplicaSCMProvider } from './scm/localReplicaSCM';
 
+let activeContext: vscode.ExtensionContext | undefined;
+let activeRemoteFileSystemProvider: RemoteFileSystemProvider | undefined;
+
+// eslint-disable-next-line @typescript-eslint/naming-convention
+export const __internal = {
+    get context() {
+        return activeContext;
+    },
+    get remoteFileSystemProvider() {
+        return activeRemoteFileSystemProvider;
+    },
+};
+
 export function activate(context: vscode.ExtensionContext) {
+    activeContext = context;
     // Register: [core] RemoteFileSystemProvider
     const remoteFileSystemProvider = new RemoteFileSystemProvider(context);
+    activeRemoteFileSystemProvider = remoteFileSystemProvider;
     context.subscriptions.push( ...remoteFileSystemProvider.triggers );
 
     // Register: [core] ProjectManagerProvider on Activitybar
@@ -49,6 +64,8 @@ export function activate(context: vscode.ExtensionContext) {
 }
 
 export function deactivate() {
+    activeRemoteFileSystemProvider = undefined;
+    activeContext = undefined;
     vscode.commands.executeCommand('setContext', `${ROOT_NAME}.activate`, false);
     vscode.commands.executeCommand('setContext', `${ROOT_NAME}.activateCompile`, false);
 }

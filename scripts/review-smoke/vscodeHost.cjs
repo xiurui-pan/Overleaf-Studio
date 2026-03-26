@@ -1,0 +1,1124 @@
+const http = require('http');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const vscode = require('vscode');
+
+const { BaseAPI } = require('../../out/api/base');
+const { ReviewPanelProvider } = require('../../out/collaboration/reviewPanelProvider');
+const { ROOT_NAME } = require('../../out/consts');
+const { RemoteFileSystemProvider } = require('../../out/core/remoteFileSystemProvider');
+const { GlobalStateManager } = require('../../out/utils/globalStateManager');
+
+const SERVER_NAME = process.env.OVERLEAF_SERVER_NAME || 'www.overleaf.com';
+const SERVER_URL = process.env.OVERLEAF_SERVER_URL || 'https://www.overleaf.com/';
+const PROJECT_ID = process.env.OVERLEAF_PROJECT_ID;
+const COOKIE_HEADER = process.env.OVERLEAF_COOKIE_HEADER;
+const REVIEW_HOST_PORT = Number(process.env.REVIEW_HOST_PORT || '43187');
+const EXTENSION_ROOT = process.env.REVIEW_EXTENSION_ROOT || path.resolve(__dirname, '..', '..');
+const SYNTHETIC_ONLY = process.env.REVIEW_SYNTHETIC_ONLY === '1';
+
+let server;
+let harness;
+
+function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitFor(predicate, description, timeoutMs = 30000, intervalMs = 250) {
+    const startedAt = Date.now();
+    let lastError;
+    while (Date.now() - startedAt < timeoutMs) {
+        try {
+            const result = await predicate();
+            if (result) {
+                return result;
+            }
+        } catch (error) {
+            lastError = error;
+        }
+        await sleep(intervalMs);
+    }
+
+    if (lastError) {
+        throw lastError;
+    }
+    throw new Error(`Timed out waiting for ${description}`);
+}
+
+class MemoryMemento {
+    constructor() {
+        this.store = new Map();
+    }
+
+    get(key, defaultValue) {
+        return this.store.has(key) ? this.store.get(key) : defaultValue;
+    }
+
+    async update(key, value) {
+        this.store.set(key, value);
+    }
+}
+
+function createExtensionContextStub() {
+    const extensionUri = vscode.Uri.file(EXTENSION_ROOT);
+    const storageRoot = fs.mkdtempSync(path.join(process.env.TEMP || os.tmpdir(), 'ow-review-storage-'));
+    const storageUri = vscode.Uri.file(storageRoot);
+    return {
+        extensionPath: EXTENSION_ROOT,
+        extensionUri,
+        globalStoragePath: storageRoot,
+        storagePath: storageRoot,
+        globalStorageUri: storageUri,
+        storageUri,
+        logPath: storageRoot,
+        logUri: storageUri,
+        globalState: new MemoryMemento(),
+        workspaceState: new MemoryMemento(),
+        subscriptions: [],
+        asAbsolutePath(relativePath) {
+            return path.join(EXTENSION_ROOT, relativePath);
+        },
+    };
+}
+
+class SyntheticSocket {
+    updateEventHandlers() {}
+}
+
+class SyntheticVfs {
+    constructor(rootDir, docs, reviewData) {
+        this.rootDir = rootDir;
+        this._userId = 'synthetic-self';
+        this.userId = this._userId;
+        this.reviewData = reviewData;
+        this.docsById = new Map(docs.map((doc) => [doc.docId, doc]));
+        this.docsByUri = new Map(docs.map((doc) => [vscode.Uri.file(doc.fsPath).toString(), doc]));
+        this.root = {
+            rootDoc_id: docs[0]?.docId,
+            rootFolder: [{
+                name: '',
+                docs: docs.map((doc) => ({
+                    _id: doc.docId,
+                    name: path.basename(doc.path),
+                    readonly: false,
+                })),
+                folders: [],
+            }],
+        };
+    }
+
+    async getAllDocumentReviews() {
+        return this.reviewData;
+    }
+
+    _resolveById(docId) {
+        const doc = this.docsById.get(docId);
+        if (!doc) {
+            return undefined;
+        }
+
+        return {
+            path: doc.path,
+            fileEntity: {
+                _id: doc.docId,
+                name: path.basename(doc.path),
+            },
+        };
+    }
+
+    pathToUri(docPath) {
+        const doc = [...this.docsById.values()].find((item) => item.path === docPath);
+        return doc ? vscode.Uri.file(doc.fsPath) : vscode.Uri.file(path.join(this.rootDir, docPath.replace(/^\//, '')));
+    }
+
+    async _resolveUri(uri) {
+        const doc = this.docsByUri.get(uri.toString()) ||
+            [...this.docsById.values()].find((item) => item.fsPath === uri.fsPath);
+        if (!doc) {
+            return {};
+        }
+
+        return {
+            fileType: 'doc',
+            fileId: doc.docId,
+            fileEntity: {
+                _id: doc.docId,
+                name: path.basename(doc.path),
+            },
+        };
+    }
+}
+
+function createSyntheticThread(threadId, authorName, content, timestamp, userId = 'synthetic-peer', resolved = false) {
+    const [firstName, ...rest] = authorName.split(' ');
+    return {
+        id: threadId,
+        resolved,
+        messages: [{
+            id: `${threadId}-message-1`,
+            content,
+            timestamp,
+            user_id: userId,
+            user: {
+                first_name: firstName,
+                last_name: rest.join(' '),
+            },
+        }],
+    };
+}
+
+function createSyntheticComment(threadId, quotedText, offset, timestamp, thread) {
+    return {
+        op: {
+            t: threadId,
+            p: offset,
+            c: quotedText,
+        },
+        metadata: {
+            ts: timestamp,
+        },
+        thread,
+    };
+}
+
+async function activateSyntheticHarness() {
+    const context = createExtensionContextStub();
+    const syntheticRoot = fs.mkdtempSync(path.join(process.env.TEMP || os.tmpdir(), 'ow-review-synth-'));
+    const docs = [
+        {
+            docId: 'synthetic-doc-alpha',
+            path: '/alpha.tex',
+            fsPath: path.join(syntheticRoot, 'alpha.tex'),
+            content: [
+                '\\section{Alpha}',
+                'alpha@example.com',
+                'This is the alpha synthetic review anchor.',
+                '',
+            ].join('\n'),
+        },
+        {
+            docId: 'synthetic-doc-beta',
+            path: '/beta.tex',
+            fsPath: path.join(syntheticRoot, 'beta.tex'),
+            content: [
+                '\\section{Beta}',
+                'beta@example.com',
+                'This is the beta synthetic review anchor.',
+                '',
+            ].join('\n'),
+        },
+    ];
+    for (const doc of docs) {
+        fs.writeFileSync(doc.fsPath, doc.content, 'utf8');
+    }
+
+    const alphaThread = createSyntheticThread(
+        'synthetic-thread-alpha',
+        'Alpha Reviewer',
+        'Alpha review message',
+        '2026-03-25T09:00:00.000Z',
+    );
+    const betaThread = createSyntheticThread(
+        'synthetic-thread-beta',
+        'Beta Reviewer',
+        'Beta review message',
+        '2026-03-25T10:00:00.000Z',
+    );
+    const alphaQuotedText = 'alpha@example.com';
+    const betaQuotedText = 'beta@example.com';
+    const reviewData = {
+        ranges: {
+            'synthetic-doc-alpha': {
+                comments: [
+                    createSyntheticComment(
+                        alphaThread.id,
+                        alphaQuotedText,
+                        docs[0].content.indexOf(alphaQuotedText),
+                        '2026-03-25T09:00:00.000Z',
+                        alphaThread,
+                    ),
+                ],
+            },
+            'synthetic-doc-beta': {
+                comments: [
+                    createSyntheticComment(
+                        betaThread.id,
+                        betaQuotedText,
+                        docs[1].content.indexOf(betaQuotedText),
+                        '2026-03-25T10:00:00.000Z',
+                        betaThread,
+                    ),
+                ],
+            },
+        },
+        threads: {
+            [alphaThread.id]: alphaThread,
+            [betaThread.id]: betaThread,
+        },
+    };
+
+    const vfs = new SyntheticVfs(syntheticRoot, docs, reviewData);
+    const reviewPanel = new ReviewPanelProvider(vfs, context, new SyntheticSocket());
+    context.subscriptions.push(...reviewPanel.triggers);
+
+    await vscode.commands.executeCommand('setContext', `${ROOT_NAME}.activate`, true);
+    await reviewPanel.initialize(true);
+    await vscode.window.showTextDocument(vscode.Uri.file(docs[0].fsPath), { preview: false });
+    await reviewPanel.initialize(true);
+
+    return {
+        api: undefined,
+        context,
+        project: {
+            id: 'synthetic-project',
+            name: 'Synthetic Review Project',
+        },
+        projectUri: vscode.Uri.file(syntheticRoot),
+        remoteFileSystemProvider: undefined,
+        reviewPanel,
+        vfs,
+        syntheticDocs: docs,
+        syntheticRoot,
+    };
+}
+
+function getReviewPanel() {
+    return harness.reviewPanel;
+}
+
+function getReviewThreads() {
+    const reviewPanel = getReviewPanel();
+    const threads = [];
+
+    for (const [docId, record] of Object.entries(reviewPanel.reviewRecords || {})) {
+        for (const comment of record.comments || []) {
+            const thread = reviewPanel.reviewThreads[comment.op.t] || comment.thread;
+            if (!thread) {
+                continue;
+            }
+
+            threads.push({
+                threadId: comment.op.t,
+                docId,
+                docPath: harness.vfs._resolveById(docId)?.path || docId,
+                quotedOffset: comment.op.p,
+                quotedText: comment.op.c,
+                resolved: Boolean(thread.resolved),
+                resolvedAt: thread.resolved_at,
+                resolvedByUserId: thread.resolved_by_user_id,
+                messages: thread.messages.map((message) => ({
+                    id: message.id,
+                    content: message.content,
+                    timestamp: message.timestamp,
+                    editedAt: message.edited_at,
+                    userId: message.user_id,
+                    author: `${message.user.first_name} ${message.user.last_name || ''}`.trim(),
+                })),
+            });
+        }
+    }
+
+    threads.sort((left, right) => {
+        if (left.docPath !== right.docPath) {
+            return left.docPath.localeCompare(right.docPath);
+        }
+        return left.quotedOffset - right.quotedOffset;
+    });
+
+    return threads;
+}
+
+function getState() {
+    return {
+        projectId: harness.project.id,
+        projectName: harness.project.name,
+        threadCount: getReviewThreads().length,
+        threads: getReviewThreads(),
+        selection: getSelectionInfo(),
+    };
+}
+
+function getSelectionInfo() {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor) {
+        return undefined;
+    }
+
+    return {
+        uri: editor.document.uri.toString(),
+        path: editor.document.uri.path,
+        selectedText: editor.document.getText(editor.selection),
+        start: {
+            line: editor.selection.start.line,
+            character: editor.selection.start.character,
+        },
+        end: {
+            line: editor.selection.end.line,
+            character: editor.selection.end.character,
+        },
+    };
+}
+
+function listFilesRecursive(rootPath) {
+    if (!fs.existsSync(rootPath)) {
+        return [];
+    }
+
+    const results = [];
+    const queue = [rootPath];
+    while (queue.length > 0) {
+        const nextPath = queue.shift();
+        const entries = fs.readdirSync(nextPath, { withFileTypes: true });
+        for (const entry of entries) {
+            const fullPath = path.join(nextPath, entry.name);
+            if (entry.isDirectory()) {
+                queue.push(fullPath);
+            } else if (entry.isFile()) {
+                results.push(fullPath);
+            }
+        }
+    }
+
+    return results.sort();
+}
+
+function findThread(match = {}) {
+    return getReviewThreads().find((thread) => {
+        if (match.threadId && thread.threadId !== match.threadId) {
+            return false;
+        }
+        if (match.docId && thread.docId !== match.docId) {
+            return false;
+        }
+        if (match.resolved !== undefined && thread.resolved !== match.resolved) {
+            return false;
+        }
+        if (match.quotedText && thread.quotedText !== match.quotedText) {
+            return false;
+        }
+        if (match.messageIncludes && !thread.messages.some((message) => message.content.includes(match.messageIncludes))) {
+            return false;
+        }
+        if (match.messageExact && !thread.messages.some((message) => message.content === match.messageExact)) {
+            return false;
+        }
+        return true;
+    });
+}
+
+function findCommentRecord(threadId) {
+    for (const [docId, record] of Object.entries(harness.reviewPanel.reviewRecords || {})) {
+        const comment = (record.comments || []).find((item) => item.op.t === threadId);
+        if (comment) {
+            return { docId, comment };
+        }
+    }
+    return undefined;
+}
+
+async function waitForThread(match, timeoutMs = 30000) {
+    return waitFor(() => findThread(match), `thread ${JSON.stringify(match)}`, timeoutMs);
+}
+
+async function waitForThreadCondition(match, condition, description, timeoutMs = 30000) {
+    return waitFor(() => {
+        const thread = findThread(match);
+        if (!thread) {
+            return undefined;
+        }
+        return condition(thread) ? thread : undefined;
+    }, description, timeoutMs);
+}
+
+async function inspectThreadLocation(threadId) {
+    const record = findCommentRecord(threadId);
+    if (!record) {
+        throw new Error(`Thread ${threadId} is unavailable`);
+    }
+
+    const resolved = harness.vfs._resolveById(record.docId);
+    if (!resolved?.path) {
+        throw new Error(`Document ${record.docId} is unavailable`);
+    }
+
+    const document = await vscode.workspace.openTextDocument(harness.vfs.pathToUri(resolved.path));
+    const location = harness.reviewPanel.resolveCommentLocation(document, record.comment, document.getText());
+
+    return {
+        docId: record.docId,
+        docPath: resolved.path,
+        location: location ? {
+            offset: location.offset,
+            length: location.length,
+            text: document.getText(location.range),
+            start: {
+                line: location.range.start.line,
+                character: location.range.start.character,
+            },
+            end: {
+                line: location.range.end.line,
+                character: location.range.end.character,
+            },
+        } : undefined,
+    };
+}
+
+async function editInsideThreadQuote(threadId, relativeStart, deleteCount, insertText = '') {
+    const record = findCommentRecord(threadId);
+    if (!record) {
+        throw new Error(`Thread ${threadId} is unavailable`);
+    }
+
+    const resolved = harness.vfs._resolveById(record.docId);
+    if (!resolved?.path) {
+        throw new Error(`Document ${record.docId} is unavailable`);
+    }
+
+    const document = await vscode.workspace.openTextDocument(harness.vfs.pathToUri(resolved.path));
+    const editor = await vscode.window.showTextDocument(document, { preview: false });
+    const location = harness.reviewPanel.resolveCommentLocation(document, record.comment, document.getText());
+    if (!location) {
+        throw new Error(`Thread ${threadId} location could not be resolved`);
+    }
+
+    const clampedStart = Math.max(0, Math.min(relativeStart, location.length));
+    const clampedDeleteCount = Math.max(0, Math.min(deleteCount, location.length - clampedStart));
+    const startOffset = location.offset + clampedStart;
+    const endOffset = startOffset + clampedDeleteCount;
+    const editRange = new vscode.Range(
+        document.positionAt(startOffset),
+        document.positionAt(endOffset),
+    );
+
+    const updated = await editor.edit((editBuilder) => {
+        editBuilder.replace(editRange, insertText);
+    });
+    if (!updated) {
+        throw new Error(`Failed to edit thread ${threadId}`);
+    }
+
+    await sleep(250);
+    return inspectThreadLocation(threadId);
+}
+
+function normalizeLines(text) {
+    return text.split('\n');
+}
+
+function listProjectDocsFromFolder(folder, prefix = '') {
+    const docs = [];
+    for (const doc of folder.docs || []) {
+        docs.push({
+            docId: doc._id,
+            path: `${prefix}/${doc.name}`,
+            readonly: Boolean(doc.readonly),
+        });
+    }
+    for (const child of folder.folders || []) {
+        docs.push(...listProjectDocsFromFolder(child, `${prefix}/${child.name}`));
+    }
+    return docs;
+}
+
+function listProjectDocs() {
+    const docs = [];
+    for (const folder of harness.vfs.root?.rootFolder || []) {
+        docs.push(...listProjectDocsFromFolder(folder, ''));
+    }
+    return docs
+        .filter((doc) => doc.path.endsWith('.tex') || doc.path.endsWith('.bib') || doc.path.endsWith('.cls'))
+        .sort((left, right) => left.path.localeCompare(right.path));
+}
+
+function collectCommentRanges(docId) {
+    return (harness.reviewPanel.reviewRecords[docId]?.comments || []).map((comment) => ({
+        start: comment.op.p,
+        end: comment.op.p + comment.op.c.length,
+    }));
+}
+
+function pickCommentTarget(document, docId) {
+    const blockedRanges = collectCommentRanges(docId);
+    const fullText = document.getText();
+    const lines = normalizeLines(fullText);
+
+    const tryPick = (asciiOnly) => {
+        let offset = 0;
+        for (const line of lines) {
+            const trimmed = line.trim();
+            const lineLength = line.length + 1;
+            if (trimmed.length >= 8 && trimmed.length <= 120) {
+                const candidate = trimmed.slice(0, Math.min(trimmed.length, 48));
+                const candidateOffset = fullText.indexOf(candidate, offset);
+                const isAscii = /^[\x20-\x7E]+$/.test(candidate);
+                const overlaps = blockedRanges.some((range) => {
+                    const end = candidateOffset + candidate.length;
+                    return Math.max(range.start, candidateOffset) < Math.min(range.end, end);
+                });
+
+                if (candidateOffset >= 0 && (!asciiOnly || isAscii) && !overlaps) {
+                    return {
+                        quotedText: candidate,
+                        quotedOffset: candidateOffset,
+                    };
+                }
+            }
+            offset += lineLength;
+        }
+
+        return undefined;
+    };
+
+    return tryPick(true) || tryPick(false);
+}
+
+async function selectCommentTarget(docId) {
+    const targetDocId = docId || harness.vfs.root?.rootDoc_id;
+    if (!targetDocId) {
+        throw new Error('Project root document is unavailable');
+    }
+
+    const resolved = harness.vfs._resolveById(targetDocId);
+    if (!resolved?.path) {
+        throw new Error(`Failed to resolve document path for ${targetDocId}`);
+    }
+
+    const document = await vscode.workspace.openTextDocument(harness.vfs.pathToUri(resolved.path));
+    const editor = await vscode.window.showTextDocument(document, { preview: false });
+    const target = pickCommentTarget(document, targetDocId);
+    if (!target) {
+        throw new Error('Failed to find a safe comment target');
+    }
+
+    const range = new vscode.Range(
+        document.positionAt(target.quotedOffset),
+        document.positionAt(target.quotedOffset + target.quotedText.length),
+    );
+    editor.selection = new vscode.Selection(range.start, range.end);
+    editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
+
+    return {
+        docId: targetDocId,
+        docPath: resolved.path,
+        quotedText: target.quotedText,
+        quotedOffset: target.quotedOffset,
+    };
+}
+
+async function selectTextInDocument(docId, text) {
+    const targetDocId = docId || harness.vfs.root?.rootDoc_id;
+    if (!targetDocId) {
+        throw new Error('Project root document is unavailable');
+    }
+
+    const resolved = harness.vfs._resolveById(targetDocId);
+    if (!resolved?.path) {
+        throw new Error(`Failed to resolve document path for ${targetDocId}`);
+    }
+
+    const document = await vscode.workspace.openTextDocument(harness.vfs.pathToUri(resolved.path));
+    const editor = await vscode.window.showTextDocument(document, { preview: false });
+    const fullText = document.getText();
+    const offset = fullText.indexOf(text);
+    if (offset < 0) {
+        throw new Error(`Failed to find "${text}" in ${resolved.path}`);
+    }
+
+    const range = new vscode.Range(
+        document.positionAt(offset),
+        document.positionAt(offset + text.length),
+    );
+    editor.selection = new vscode.Selection(range.start, range.end);
+    editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
+    await sleep(250);
+
+    return {
+        docId: targetDocId,
+        docPath: resolved.path,
+        selection: getSelectionInfo(),
+    };
+}
+
+function getBridgeSnapshotFiles() {
+    const storageRoot = harness.context.globalStorageUri?.fsPath;
+    if (!storageRoot) {
+        return [];
+    }
+
+    return listFilesRecursive(storageRoot).map((fullPath) => ({
+        path: fullPath,
+        relativePath: path.relative(storageRoot, fullPath),
+        content: fs.readFileSync(fullPath, 'utf8'),
+    }));
+}
+
+function getBridgeProvider() {
+    return harness.vfs.clientManagerItem?.manager?.codexBridge;
+}
+
+async function withPromptResponse(response, callback) {
+    const reviewPanel = getReviewPanel();
+    const original = reviewPanel.promptForComment;
+    reviewPanel.promptForComment = async () => response;
+    try {
+        return await callback();
+    } finally {
+        reviewPanel.promptForComment = original;
+    }
+}
+
+async function withWarningConfirmation(callback) {
+    const original = vscode.window.showWarningMessage;
+    const replacement = async (_message, ...items) => items[0];
+
+    try {
+        vscode.window.showWarningMessage = replacement;
+        return await callback();
+    } finally {
+        vscode.window.showWarningMessage = original;
+    }
+}
+
+function readTreeItemLabel(item) {
+    if (typeof item.label === 'string') {
+        return item.label;
+    }
+    if (item.label && typeof item.label.label === 'string') {
+        return item.label.label;
+    }
+    return '';
+}
+
+async function serializeTree(itemsPromise) {
+    const items = await Promise.resolve(itemsPromise);
+    const nodes = [];
+    for (const item of items) {
+        const node = {
+            label: readTreeItemLabel(item),
+            description: item.description,
+            contextValue: item.contextValue,
+            tooltip: typeof item.tooltip === 'string' ? item.tooltip : undefined,
+            collapsibleState: item.collapsibleState,
+            expanded: item.collapsibleState === vscode.TreeItemCollapsibleState.Expanded,
+            children: [],
+        };
+        if (item.contextValue !== 'reviewStatus' && item.collapsibleState !== vscode.TreeItemCollapsibleState.None) {
+            node.children = await serializeTree(harness.reviewPanel.getChildren(item));
+        }
+        nodes.push(node);
+    }
+    return nodes;
+}
+
+async function getTreeSnapshot() {
+    return {
+        unsupportedReason: harness.reviewPanel.unsupportedReason,
+        tree: await serializeTree(harness.reviewPanel.getChildren()),
+    };
+}
+
+async function withSyntheticReviewState(payload, callback) {
+    const panel = harness.reviewPanel;
+    const original = {
+        initialized: panel.initialized,
+        reviewRecords: panel.reviewRecords,
+        reviewThreads: panel.reviewThreads,
+        unsupportedReason: panel.unsupportedReason,
+        userId: harness.vfs.userId,
+    };
+
+    panel.initialized = true;
+    panel.reviewRecords = payload.reviewRecords || {};
+    panel.reviewThreads = payload.reviewThreads || {};
+    panel.unsupportedReason = payload.unsupportedReason;
+    if (payload.userId) {
+        harness.vfs.userId = payload.userId;
+    }
+    panel.refreshTree();
+
+    try {
+        return await callback();
+    } finally {
+        panel.initialized = original.initialized;
+        panel.reviewRecords = original.reviewRecords;
+        panel.reviewThreads = original.reviewThreads;
+        panel.unsupportedReason = original.unsupportedReason;
+        harness.vfs.userId = original.userId;
+        panel.refreshTree();
+    }
+}
+
+async function activateHarness() {
+    if (SYNTHETIC_ONLY) {
+        return activateSyntheticHarness();
+    }
+
+    if (!PROJECT_ID) {
+        throw new Error('OVERLEAF_PROJECT_ID is missing');
+    }
+    if (!COOKIE_HEADER) {
+        throw new Error('OVERLEAF_COOKIE_HEADER is missing');
+    }
+
+    const context = createExtensionContextStub();
+    const remoteFileSystemProvider = new RemoteFileSystemProvider(context);
+    context.subscriptions.push(...remoteFileSystemProvider.triggers);
+    context.subscriptions.push(vscode.commands.registerCommand(`${ROOT_NAME}.compileManager.compile`, async () => undefined));
+    const api = new BaseAPI(SERVER_URL);
+    GlobalStateManager.addServer(context, SERVER_NAME, SERVER_URL);
+    await waitFor(async () => {
+        await GlobalStateManager.loginServer(context, api, SERVER_NAME, { cookies: COOKIE_HEADER });
+        return true;
+    }, 'Overleaf login', 30000, 1000);
+
+    const projects = await waitFor(async () => {
+        const fetched = await GlobalStateManager.fetchServerProjects(context, api, SERVER_NAME);
+        return fetched.length > 0 ? fetched : undefined;
+    }, 'Overleaf project list', 60000, 2000);
+    const project = projects.find((item) => item.id === PROJECT_ID);
+    if (!project) {
+        throw new Error(`Project ${PROJECT_ID} is unavailable in the extension login`);
+    }
+
+    const projectUri = vscode.Uri.parse(
+        `${ROOT_NAME}://${SERVER_NAME}/${encodeURIComponent(project.name)}?user=${project.userId}&project=${project.id}`,
+    );
+    const vfs = await vscode.commands.executeCommand('remoteFileSystem.prefetch', projectUri);
+    await vfs.init();
+    await vscode.commands.executeCommand('setContext', `${ROOT_NAME}.activate`, true);
+
+    const reviewPanel = vfs.clientManagerItem?.manager?.reviewPanel;
+    if (!reviewPanel) {
+        throw new Error('Review panel provider did not initialize');
+    }
+
+    await reviewPanel.initialize(true);
+    await waitFor(() => {
+        if (reviewPanel.unsupportedReason) {
+            throw new Error(reviewPanel.unsupportedReason);
+        }
+        return Object.keys(reviewPanel.reviewRecords || {}).length > 0 ? true : undefined;
+    }, 'review data to load');
+
+    return {
+        api,
+        context,
+        project,
+        projectUri,
+        remoteFileSystemProvider,
+        reviewPanel,
+        vfs,
+    };
+}
+
+async function invokeAction(action, payload = {}) {
+    switch (action) {
+        case 'health':
+            return { ready: Boolean(harness), threadCount: getReviewThreads().length };
+        case 'state':
+            return getState();
+        case 'listDocs':
+            return { docs: listProjectDocs() };
+        case 'treeSnapshot':
+            return getTreeSnapshot();
+        case 'openDoc': {
+            const resolved = harness.vfs._resolveById(payload.docId);
+            if (!resolved || !resolved.path) {
+                throw new Error(`Document ${payload.docId} is unavailable`);
+            }
+            const document = await vscode.workspace.openTextDocument(harness.vfs.pathToUri(resolved.path));
+            await vscode.window.showTextDocument(document, { preview: false });
+            await harness.reviewPanel.syncReviewViewToEditor(vscode.window.activeTextEditor);
+            await sleep(250);
+            return {
+                docId: payload.docId,
+                selection: getSelectionInfo(),
+                tree: await getTreeSnapshot(),
+            };
+        }
+        case 'selectText': {
+            return selectTextInDocument(payload.docId, payload.text);
+        }
+        case 'prependDocText': {
+            const resolved = harness.vfs._resolveById(payload.docId);
+            if (!resolved || !resolved.path) {
+                throw new Error(`Document ${payload.docId} is unavailable`);
+            }
+            const document = await vscode.workspace.openTextDocument(harness.vfs.pathToUri(resolved.path));
+            const editor = await vscode.window.showTextDocument(document, { preview: false });
+            const inserted = await editor.edit((editBuilder) => {
+                editBuilder.insert(new vscode.Position(0, 0), payload.text || '');
+            });
+            if (!inserted) {
+                throw new Error(`Failed to prepend text to ${payload.docId}`);
+            }
+            await sleep(250);
+            return {
+                docId: payload.docId,
+                selection: getSelectionInfo(),
+            };
+        }
+        case 'copyFileSnapshotPath': {
+            await vscode.commands.executeCommand(`${ROOT_NAME}.collaboration.copyFileSnapshotPath`);
+            await sleep(250);
+            return {
+                clipboard: await vscode.env.clipboard.readText(),
+                files: getBridgeSnapshotFiles(),
+                selection: getSelectionInfo(),
+            };
+        }
+        case 'copyProjectSnapshotPath': {
+            await vscode.commands.executeCommand(`${ROOT_NAME}.collaboration.copyProjectSnapshotPath`);
+            await sleep(250);
+            return {
+                clipboard: await vscode.env.clipboard.readText(),
+                files: getBridgeSnapshotFiles(),
+                selection: getSelectionInfo(),
+            };
+        }
+        case 'copySelectionSnapshotPath': {
+            await vscode.commands.executeCommand(`${ROOT_NAME}.collaboration.copySelectionSnapshotPath`);
+            await sleep(250);
+            return {
+                clipboard: await vscode.env.clipboard.readText(),
+                files: getBridgeSnapshotFiles(),
+                selection: getSelectionInfo(),
+            };
+        }
+        case 'bridgeSnapshot': {
+            const bridge = getBridgeProvider();
+            if (!bridge) {
+                throw new Error('Codex bridge provider is unavailable');
+            }
+            const snapshot = await bridge.captureSnapshot(payload.kind || 'file');
+            return {
+                snapshotUri: snapshot?.snapshotUri?.fsPath,
+                target: snapshot?.target,
+                files: getBridgeSnapshotFiles(),
+                commands: (await vscode.commands.getCommands(true)).filter((name) => name.includes('Snapshot')),
+                selection: getSelectionInfo(),
+            };
+        }
+        case 'baseline': {
+            const thread = await waitForThread({
+                messageIncludes: payload.messageIncludes || '邮箱需要改',
+            }, payload.timeoutMs || 30000);
+            return { thread };
+        }
+        case 'inspectThreadLocation': {
+            return inspectThreadLocation(payload.threadId);
+        }
+        case 'openThread': {
+            await vscode.commands.executeCommand(`${ROOT_NAME}.collaboration.openReviewThread`, {
+                threadId: payload.threadId,
+            });
+            const thread = await waitForThread({ threadId: payload.threadId }, payload.timeoutMs || 30000);
+            await waitFor(async () => {
+                const location = await inspectThreadLocation(payload.threadId);
+                const selection = getSelectionInfo();
+                const expectedText = location.location?.text || thread.quotedText;
+                return selection && selection.selectedText === expectedText ? selection : undefined;
+            }, `editor selection for thread ${payload.threadId}`, payload.timeoutMs || 15000);
+            return {
+                thread,
+                location: await inspectThreadLocation(payload.threadId),
+                selection: getSelectionInfo(),
+            };
+        }
+        case 'editInsideThreadQuote': {
+            return editInsideThreadQuote(
+                payload.threadId,
+                payload.relativeStart || 0,
+                payload.deleteCount || 0,
+                payload.insertText || '',
+            );
+        }
+        case 'addComment': {
+            const target = await selectCommentTarget(payload.docId);
+            await withPromptResponse(payload.content, () => vscode.commands.executeCommand(`${ROOT_NAME}.collaboration.addComment`));
+            const thread = await waitForThread({
+                docId: target.docId,
+                messageExact: payload.content,
+                quotedText: target.quotedText,
+            }, payload.timeoutMs || 30000);
+            return { target, thread, selection: getSelectionInfo() };
+        }
+        case 'probeSyntheticTree': {
+            return withSyntheticReviewState(payload, async () => ({
+                snapshot: await getTreeSnapshot(),
+            }));
+        }
+        case 'reply': {
+            await withPromptResponse(payload.content, () => vscode.commands.executeCommand(`${ROOT_NAME}.collaboration.replyToReviewThread`, {
+                threadId: payload.threadId,
+            }));
+            const thread = await waitForThreadCondition(
+                { threadId: payload.threadId },
+                (item) => item.messages.some((message) => message.content === payload.content),
+                `reply ${payload.content}`,
+                payload.timeoutMs || 30000,
+            );
+            return { thread };
+        }
+        case 'resolve': {
+            await vscode.commands.executeCommand(`${ROOT_NAME}.collaboration.resolveReviewThread`, {
+                threadId: payload.threadId,
+            });
+            const thread = await waitForThreadCondition(
+                { threadId: payload.threadId },
+                (item) => item.resolved,
+                `thread ${payload.threadId} to resolve`,
+                payload.timeoutMs || 30000,
+            );
+            return { thread };
+        }
+        case 'reopen': {
+            await vscode.commands.executeCommand(`${ROOT_NAME}.collaboration.reopenReviewThread`, {
+                threadId: payload.threadId,
+            });
+            const thread = await waitForThreadCondition(
+                { threadId: payload.threadId },
+                (item) => !item.resolved,
+                `thread ${payload.threadId} to reopen`,
+                payload.timeoutMs || 30000,
+            );
+            return { thread };
+        }
+        case 'editMessage': {
+            await withPromptResponse(payload.content, () => vscode.commands.executeCommand(`${ROOT_NAME}.collaboration.editReviewMessage`, {
+                threadId: payload.threadId,
+                messageId: payload.messageId,
+            }));
+            const thread = await waitForThreadCondition(
+                { threadId: payload.threadId },
+                (item) => item.messages.some((message) => message.id === payload.messageId && message.content === payload.content),
+                `message ${payload.messageId} to update`,
+                payload.timeoutMs || 30000,
+            );
+            return { thread };
+        }
+        case 'deleteMessage': {
+            const attemptCommandDelete = async () => withWarningConfirmation(() => vscode.commands.executeCommand(
+                `${ROOT_NAME}.collaboration.deleteReviewMessage`,
+                {
+                    threadId: payload.threadId,
+                    messageId: payload.messageId,
+                },
+            ));
+
+            try {
+                await attemptCommandDelete();
+            } catch (_error) {
+                await harness.vfs.deleteCommentThreadMessage(payload.threadId, payload.messageId);
+            }
+
+            const thread = await waitForThreadCondition(
+                { threadId: payload.threadId },
+                (item) => !item.messages.some((message) => message.id === payload.messageId),
+                `message ${payload.messageId} to delete`,
+                payload.timeoutMs || 30000,
+            );
+            return { thread };
+        }
+        case 'deleteResolvedThread': {
+            const attemptCommandDelete = async () => withWarningConfirmation(() => vscode.commands.executeCommand(
+                `${ROOT_NAME}.collaboration.deleteResolvedReviewThread`,
+                {
+                    docId: payload.docId,
+                    threadId: payload.threadId,
+                },
+            ));
+
+            try {
+                await attemptCommandDelete();
+            } catch (_error) {
+                await harness.vfs.deleteResolvedCommentThread(payload.docId, payload.threadId);
+            }
+
+            await waitFor(() => !findThread({ threadId: payload.threadId }) ? true : undefined, `thread ${payload.threadId} to delete`, payload.timeoutMs || 30000);
+            return { deleted: true };
+        }
+        case 'waitForThread': {
+            const thread = await waitForThread(payload, payload.timeoutMs || 30000);
+            return { thread };
+        }
+        case 'waitForThreadAbsent': {
+            await waitFor(() => !findThread({ threadId: payload.threadId }) ? true : undefined, `thread ${payload.threadId} absence`, payload.timeoutMs || 30000);
+            return { deleted: true };
+        }
+        case 'waitForResolvedState': {
+            const thread = await waitForThreadCondition(
+                { threadId: payload.threadId },
+                (item) => item.resolved === payload.resolved,
+                `thread ${payload.threadId} resolved=${payload.resolved}`,
+                payload.timeoutMs || 30000,
+            );
+            return { thread };
+        }
+        case 'shutdown':
+            setTimeout(() => {
+                server.close();
+            }, 100);
+            return { shuttingDown: true };
+        default:
+            throw new Error(`Unknown action: ${action}`);
+    }
+}
+
+function sendJson(response, statusCode, payload) {
+    response.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
+    response.end(JSON.stringify(payload));
+}
+
+function readRequestBody(request) {
+    return new Promise((resolve, reject) => {
+        const chunks = [];
+        request.on('data', (chunk) => chunks.push(chunk));
+        request.on('end', () => {
+            const raw = Buffer.concat(chunks).toString('utf8');
+            resolve(raw ? JSON.parse(raw) : {});
+        });
+        request.on('error', reject);
+    });
+}
+
+async function handleRequest(request, response) {
+    try {
+        if (request.method === 'GET' && request.url === '/health') {
+            sendJson(response, 200, { ok: true, data: { ready: Boolean(harness) } });
+            return;
+        }
+
+        if (request.method !== 'POST' || request.url !== '/invoke') {
+            sendJson(response, 404, { ok: false, error: 'Not found' });
+            return;
+        }
+
+        const body = await readRequestBody(request);
+        const result = await invokeAction(body.action, body.payload || {});
+        sendJson(response, 200, { ok: true, data: result });
+    } catch (error) {
+        sendJson(response, 500, {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+            stack: error instanceof Error ? error.stack : undefined,
+        });
+    }
+}
+
+exports.run = async function run() {
+    harness = await activateHarness();
+
+    server = http.createServer((request, response) => {
+        void handleRequest(request, response);
+    });
+
+    await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(REVIEW_HOST_PORT, '127.0.0.1', resolve);
+    });
+
+    console.log(`[review-host] listening on ${REVIEW_HOST_PORT}`);
+    await new Promise((resolve) => server.once('close', resolve));
+};
