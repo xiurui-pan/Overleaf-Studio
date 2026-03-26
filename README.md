@@ -40,7 +40,7 @@ The in-repo documentation index is available at [docs/README.md](./docs/README.m
   > Browse review threads by file, jump between highlighted ranges and thread entries, reply/resolve/reopen threads, and keep resolved discussions grouped separately.
 
 - Export Project and Reviewed Mirror Sync for AI-assisted Workflows
-  > Export a raw local mirror of the current Overleaf project, review proposed changes with a live diff preview, then sync all or selected text changes back to Overleaf.
+  > Export a raw local mirror of the current Overleaf project, review proposed changes from the dedicated Mirror Sync panel or inline file CodeLens actions, then sync only the approved text changes back to Overleaf.
 
 - Open Project Locally, Compile/Preview with [LaTeX-Workshop](https://github.com/James-Yu/LaTeX-Workshop)
 
@@ -65,7 +65,15 @@ There is also a command-palette action named **Refresh Project Mirror** if you w
 
 A dedicated status-bar item shows whether the mirror is in reviewed mode, auto-syncing safely, waiting for manual review, or paused by an error.
 
-While browsing sync chunks, a larger live diff preview opens beside the picker so you can inspect the exact change before you approve it.
+The Explorer now also includes a dedicated **Mirror Sync** view with:
+
+- a live status summary,
+- pending changes grouped by file,
+- per-file and per-chunk approval,
+- recent mirror activity and issue groups,
+- direct **Diff** / approve actions from both the tree and inline CodeLens inside exported files.
+
+While browsing sync chunks, a larger live diff preview opens beside the picker so you can inspect the exact change before you approve it. Exported mirrors also write `.overleaf-workshop-bridge.json` into the project mirror plus a shared `bridge.json` under the extension storage so external tools can discover the stable mirror path without hardcoded machine-specific links.
 For more details, see [docs/wiki.md](./docs/wiki.md#review-panel-and-comments) and [docs/wiki.md](./docs/wiki.md#ai-bridge-and-reviewed-mirror-sync).
 
 ### How to Login with Cookies

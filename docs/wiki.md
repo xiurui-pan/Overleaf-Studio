@@ -339,6 +339,7 @@ Open any remote Overleaf `.tex` file and use **Export Project** from the editor 
 - The export writes the original project files to a project-specific folder under the extension storage.
 - The same project reuses the same export folder on later sessions; exporting again refreshes that mirror in place.
 - The exported folder path is copied to the clipboard so you can hand it to Codex, Claude Code CLI, or other local tools.
+- The mirror root also gets a `.overleaf-workshop-bridge.json` file, and the extension storage keeps a shared `bridge.json`, so external tools can discover the stable project-export path and related snapshot folders without hardcoded personal paths.
 
 For command-palette workflows, the extension also provides read-only snapshot commands for the current file, selection, and whole project.
 Review Sync, Refresh Project Mirror, and Auto Sync can also auto-initialize that mirror for the current project if it does not exist yet.
@@ -351,6 +352,23 @@ There are two sync commands on the editor toolbar for remote Overleaf files:
 - **Review Sync**: opens the same picker with nothing preselected, so you approve only the chunks you want.
 
 Both commands require review before syncing. There is no direct one-click sync path that skips the review picker.
+
+#### Mirror Sync Panel and Inline Approval
+
+The Explorer includes a dedicated **Mirror Sync** view for the exported project mirror:
+
+- **Pending Changes** groups proposed sync operations by file.
+- Each file expands into chunk-level update/create/delete items with a compact unified-diff summary.
+- **Recent Activity** records sync state transitions and completed reviewed sync actions.
+- **Conflicts**, **Unsupported**, and **Stale Mirror** groups surface cases that still need manual attention.
+
+You can approve changes in three ways:
+
+- right-click a file or chunk in the **Mirror Sync** tree,
+- use the view-title **Sync Approved** action after you have approved the target items,
+- open an exported mirror file and use inline CodeLens actions such as **Approve**, **Clear**, and **Diff** right above each pending chunk.
+
+The `Diff` action opens a larger side-by-side preview so you can inspect the exact local-to-Overleaf patch before approving it.
 
 #### Mirror Sync Mode
 
@@ -366,6 +384,7 @@ The status bar exposes a compact mirror-sync indicator:
 - `Mirror Paused`: Auto Sync hit an error and needs attention.
 
 When the status bar shows `Mirror Review`, clicking it opens **Review Sync** directly. In other states it opens the mirror-sync mode or refresh action that best matches the current state.
+The same status information is also reflected in the **Mirror Sync** explorer together with recent activity so auto-sync behavior is easier to audit.
 
 #### Refresh the Mirror Without Re-exporting
 
@@ -377,7 +396,7 @@ Use **Refresh Project Mirror** from the command palette when you want to force a
 
 #### Live Diff Preview
 
-While the review picker is open, the active chunk opens a larger diff preview beside the picker.
+While the review picker is open, the active chunk opens a larger diff preview beside the picker. The same diff preview is also available from the **Mirror Sync** tree and the inline `Diff` CodeLens inside exported files.
 
 - The picker remains compact and is used only for selecting chunks.
 - The side-by-side diff preview updates as you move between items.

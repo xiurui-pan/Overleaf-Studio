@@ -468,6 +468,63 @@
         "title": "%commands.collaboration.refreshProjectMirrorFromOverleaf.title%",
         "enablement": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
         "category": "%extension.displayName%"
+      },
+      {
+        "command": "overleaf-workshop.collaboration.refreshMirrorSyncPanel",
+        "title": "%commands.collaboration.refreshMirrorSyncPanel.title%",
+        "icon": "$(refresh)",
+        "enablement": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
+        "category": "%extension.displayName%"
+      },
+      {
+        "command": "overleaf-workshop.collaboration.syncApprovedMirrorChanges",
+        "title": "%commands.collaboration.syncApprovedMirrorChanges.title%",
+        "icon": "$(check)",
+        "enablement": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
+        "category": "%extension.displayName%"
+      },
+      {
+        "command": "overleaf-workshop.collaboration.showMirrorSyncLog",
+        "title": "%commands.collaboration.showMirrorSyncLog.title%",
+        "icon": "$(output)",
+        "enablement": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
+        "category": "%extension.displayName%"
+      },
+      {
+        "command": "overleaf-workshop.collaboration.copyBridgeMetadataPath",
+        "title": "%commands.collaboration.copyBridgeMetadataPath.title%",
+        "enablement": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
+        "category": "%extension.displayName%"
+      },
+      {
+        "command": "overleaf-workshop.collaboration.openMirrorSyncTarget",
+        "title": "%commands.collaboration.openMirrorSyncTarget.title%",
+        "enablement": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
+        "category": "%extension.displayName%"
+      },
+      {
+        "command": "overleaf-workshop.collaboration.approveMirrorSyncTarget",
+        "title": "%commands.collaboration.approveMirrorSyncTarget.title%",
+        "enablement": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
+        "category": "%extension.displayName%"
+      },
+      {
+        "command": "overleaf-workshop.collaboration.clearMirrorSyncTargetApproval",
+        "title": "%commands.collaboration.clearMirrorSyncTargetApproval.title%",
+        "enablement": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
+        "category": "%extension.displayName%"
+      },
+      {
+        "command": "overleaf-workshop.collaboration.approveMirrorSyncFile",
+        "title": "%commands.collaboration.approveMirrorSyncFile.title%",
+        "enablement": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
+        "category": "%extension.displayName%"
+      },
+      {
+        "command": "overleaf-workshop.collaboration.clearMirrorSyncFileApproval",
+        "title": "%commands.collaboration.clearMirrorSyncFileApproval.title%",
+        "enablement": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
+        "category": "%extension.displayName%"
       }
     ],
     "keybindings": [
@@ -630,6 +687,13 @@
           "when": "resourceScheme == overleaf-workshop || overleaf-workshop.activate"
         },
         {
+          "id": "overleaf-workshop.mirrorSync",
+          "icon": "$(sync)",
+          "name": "%views.explorer.overleaf-workshop.mirrorSync.name%",
+          "contextualTitle": "%views.explorer.overleaf-workshop.mirrorSync.contextualTitle%",
+          "when": "resourceScheme == overleaf-workshop || overleaf-workshop.activate"
+        },
+        {
           "type": "webview",
           "id": "overleaf-workshop.chatWebview",
           "icon": "$(feedback)",
@@ -683,6 +747,21 @@
         {
           "command": "overleaf-workshop.projectHistory.clearSelection",
           "when": "view == overleaf-workshop.projectHistory",
+          "group": "navigation@3"
+        },
+        {
+          "command": "overleaf-workshop.collaboration.syncApprovedMirrorChanges",
+          "when": "view == overleaf-workshop.mirrorSync",
+          "group": "navigation@1"
+        },
+        {
+          "command": "overleaf-workshop.collaboration.refreshMirrorSyncPanel",
+          "when": "view == overleaf-workshop.mirrorSync",
+          "group": "navigation@2"
+        },
+        {
+          "command": "overleaf-workshop.collaboration.showMirrorSyncLog",
+          "when": "view == overleaf-workshop.mirrorSync",
           "group": "navigation@3"
         }
       ],
@@ -905,6 +984,36 @@
         {
           "command": "overleaf-workshop.collaboration.deleteResolvedReviewThread",
           "when": "view == overleaf-workshop.reviewThreads && viewItem == reviewResolvedMessageReadonly",
+          "group": "navigation@3"
+        },
+        {
+          "command": "overleaf-workshop.collaboration.openMirrorSyncTarget",
+          "when": "view == overleaf-workshop.mirrorSync && viewItem == mirrorSyncFile",
+          "group": "navigation@1"
+        },
+        {
+          "command": "overleaf-workshop.collaboration.approveMirrorSyncFile",
+          "when": "view == overleaf-workshop.mirrorSync && viewItem == mirrorSyncFile",
+          "group": "navigation@2"
+        },
+        {
+          "command": "overleaf-workshop.collaboration.clearMirrorSyncFileApproval",
+          "when": "view == overleaf-workshop.mirrorSync && viewItem == mirrorSyncFile",
+          "group": "navigation@3"
+        },
+        {
+          "command": "overleaf-workshop.collaboration.openMirrorSyncTarget",
+          "when": "view == overleaf-workshop.mirrorSync && viewItem == mirrorSyncTarget",
+          "group": "navigation@1"
+        },
+        {
+          "command": "overleaf-workshop.collaboration.approveMirrorSyncTarget",
+          "when": "view == overleaf-workshop.mirrorSync && viewItem == mirrorSyncTarget",
+          "group": "navigation@2"
+        },
+        {
+          "command": "overleaf-workshop.collaboration.clearMirrorSyncTargetApproval",
+          "when": "view == overleaf-workshop.mirrorSync && viewItem == mirrorSyncTarget",
           "group": "navigation@3"
         }
       ]

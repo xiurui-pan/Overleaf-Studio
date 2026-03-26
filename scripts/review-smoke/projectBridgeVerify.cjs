@@ -259,6 +259,31 @@ async function main() {
         assertCondition(!refreshedContent.includes(sentinel), 'Project export did not overwrite the previous file');
         assertCondition(refreshedContent.includes('\\documentclass'), 'Overwritten project export content is invalid');
 
+        const copiedBridgeMetadata = await invokeHost('copyBridgeMetadataPath');
+        const bridgeMetadata = await invokeHost('readBridgeMetadata');
+        assertCondition(copiedBridgeMetadata.clipboard && fs.existsSync(copiedBridgeMetadata.clipboard), 'Bridge metadata path was not copied or written');
+        assertCondition(
+            copiedBridgeMetadata.clipboard === bridgeMetadata.exportMetadataPath,
+            'Copied bridge metadata path does not match the exported metadata file',
+        );
+        assertCondition(fs.existsSync(bridgeMetadata.bridgeMetadataPath), 'Shared bridge.json was not written');
+        assertCondition(bridgeMetadata.exportMetadata.exportRoot === exportRoot, 'Export metadata did not point at the stable export root');
+        assertCondition(bridgeMetadata.bridgeMetadata.exportRoot === exportRoot, 'Shared bridge metadata did not point at the stable export root');
+        assertCondition(bridgeMetadata.exportMetadata.projectId === projectId, 'Bridge metadata project id mismatch');
+        assertCondition(
+            bridgeMetadata.exportMetadata.manifestPath.endsWith('.overleaf-workshop-sync.json'),
+            'Bridge metadata manifest path is missing the sync manifest',
+        );
+        assertCondition(
+            bridgeMetadata.exportMetadata.mirrorSyncStatus && typeof bridgeMetadata.exportMetadata.mirrorSyncStatus.state === 'string',
+            'Bridge metadata is missing mirror sync status details',
+        );
+        assertCondition(
+            bridgeMetadata.exportMetadata.snapshotDirectories &&
+            fs.existsSync(path.dirname(bridgeMetadata.bridgeMetadataPath)),
+            'Bridge metadata snapshot directories were not recorded',
+        );
+
         const projectBridge = await invokeHost('bridgeSnapshot', { kind: 'project' });
         assertCondition(projectBridge.snapshotUri && fs.existsSync(projectBridge.snapshotUri), 'Project Codex snapshot was not created');
         const bridgeContent = fs.readFileSync(projectBridge.snapshotUri, 'utf8');
@@ -277,6 +302,8 @@ async function main() {
             docCount: docsResult.docs.length,
             exportRoot,
             codexSnapshotPath: projectBridge.snapshotUri,
+            bridgeMetadataPath: bridgeMetadata.exportMetadataPath,
+            bridgeRootMetadataPath: bridgeMetadata.bridgeMetadataPath,
             sampleDocs: sampleDocs.map((doc) => doc.path),
             status: 'passed',
         };

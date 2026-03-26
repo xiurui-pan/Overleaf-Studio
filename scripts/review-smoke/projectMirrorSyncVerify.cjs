@@ -442,6 +442,12 @@ async function main() {
         assertCondition(exportRoot && fs.existsSync(exportRoot), 'Project mirror folder was not auto-initialized for reviewed sync');
         const manifestPath = path.join(exportRoot, '.overleaf-workshop-sync.json');
         assertCondition(fs.existsSync(manifestPath), 'Sync manifest was not written during automatic mirror initialization');
+        const bootstrapPanel = await invokeHost('mirrorSyncTreeSnapshot');
+        assertCondition(bootstrapPanel.snapshot && bootstrapPanel.snapshot.status, 'Mirror Sync panel snapshot was not available');
+        assertCondition(
+            Array.isArray(bootstrapPanel.tree) && bootstrapPanel.tree.some((node) => node.label.includes('Pending Changes')),
+            'Mirror Sync tree did not expose the pending-changes group',
+        );
 
         const stamp = new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14);
         tempFileName = `codex-sync-${stamp}.tex`;
@@ -458,7 +464,16 @@ async function main() {
             '',
         ].join('\n'), 'utf8');
 
-        const createResult = await invokeHost('syncProjectMirror');
+        const createPanel = await invokeHost('mirrorSyncPanelSnapshot');
+        const createFile = (createPanel.snapshot?.files || []).find((file) => file.remotePath === tempRemotePath);
+        assertCondition(createFile && createFile.targets.length === 1 && createFile.targets[0].target.kind === 'create', 'Mirror Sync panel did not surface the pending file creation');
+        const createSync = await invokeHost('approveMirrorSyncFile', { remotePath: tempRemotePath });
+        assertCondition(
+            (createSync.snapshot?.files || []).some((file) => file.remotePath === tempRemotePath),
+            'Mirror Sync panel stopped tracking the approved file creation before syncing',
+        );
+        const createResult = await invokeHost('syncApprovedMirrorChanges');
+        assertCondition((createResult.snapshot?.activity || []).length > 0, 'Mirror Sync activity log did not record the completed sync');
         assertCondition(createResult.docs.some((doc) => doc.path === tempRemotePath), 'Sync did not create the temporary file in the extension tree');
 
         let browserState = await waitForBrowserState(
@@ -477,7 +492,21 @@ async function main() {
             '',
         ].join('\n'), 'utf8');
 
-        const updateResult = await invokeHost('syncProjectMirror');
+        const updatePanel = await invokeHost('mirrorSyncPanelSnapshot');
+        const updateFile = (updatePanel.snapshot?.files || []).find((file) => file.remotePath === tempRemotePath);
+        assertCondition(updateFile && updateFile.targets.some((target) => target.target.kind === 'update'), 'Mirror Sync panel did not surface the pending temp-file edit');
+        assertCondition(updateFile.targets.every((target) => (target.preview || '').includes('@@ -')), 'Mirror Sync panel update targets did not include unified diff previews');
+        const updateCodeLenses = await invokeHost('mirrorSyncCodeLensSnapshot', { remotePath: tempRemotePath });
+        assertCondition(updateCodeLenses.lenses.some((lens) => lens.title === 'Approve'), 'Expected an Approve code lens for the pending temp-file edit');
+        assertCondition(updateCodeLenses.lenses.some((lens) => lens.title === 'Diff'), 'Expected a Diff code lens for the pending temp-file edit');
+        const updateTarget = updateFile.targets.find((target) => (target.preview || '').includes(updatedMarker)) || updateFile.targets[0];
+        const updateOpen = await invokeHost('openMirrorSyncTarget', { target: updateTarget.target });
+        assertCondition(
+            updateOpen.activeDocument && updateOpen.activeDocument.endsWith(tempFileName),
+            'Open Mirror Change did not focus the local mirror file',
+        );
+        await invokeHost('approveMirrorSyncTarget', { target: updateTarget.target });
+        const updateResult = await invokeHost('syncApprovedMirrorChanges');
         assertCondition(updateResult.docs.some((doc) => doc.path === tempRemotePath), 'Updated temporary file disappeared from the extension tree');
 
         browserState = await waitForBrowserState(
@@ -495,7 +524,14 @@ async function main() {
         const reviewShiftLine = `% [codex-sync-review-shift ${stamp}]`;
         fs.writeFileSync(cvPath, `${reviewShiftLine}\n${originalCvContent}`, 'utf8');
 
-        await invokeHost('syncProjectMirror');
+        const cvPanel = await invokeHost('mirrorSyncPanelSnapshot');
+        const cvFile = (cvPanel.snapshot?.files || []).find((file) => file.remotePath === '/CV.tex');
+        assertCondition(cvFile && cvFile.targets.some((target) => (target.preview || '').includes(reviewShiftLine)), 'Mirror Sync panel did not expose the CV.tex review-preserving shift');
+        const cvCodeLenses = await invokeHost('mirrorSyncCodeLensSnapshot', { remotePath: '/CV.tex' });
+        assertCondition(cvCodeLenses.lenses.some((lens) => lens.title === 'Approve'), 'Expected an Approve code lens for the CV.tex review-preserving shift');
+        const cvTarget = cvFile.targets.find((target) => (target.preview || '').includes(reviewShiftLine)) || cvFile.targets[0];
+        await invokeHost('approveMirrorSyncTarget', { target: cvTarget.target });
+        const cvSync = await invokeHost('syncApprovedMirrorChanges');
         const shiftedThreadResult = await invokeHost('openThread', { threadId: baselineThread.threadId });
         assertCondition(
             shiftedThreadResult.selection && shiftedThreadResult.selection.selectedText === baselineThread.quotedText,
@@ -517,7 +553,11 @@ async function main() {
         await invokeHost('syncProjectMirror');
 
         fs.unlinkSync(tempFilePath);
-        const deleteResult = await invokeHost('syncProjectMirror');
+        const deletePanel = await invokeHost('mirrorSyncPanelSnapshot');
+        const deleteFile = (deletePanel.snapshot?.files || []).find((file) => file.remotePath === tempRemotePath);
+        assertCondition(deleteFile && deleteFile.targets.length === 1 && deleteFile.targets[0].target.kind === 'delete', 'Mirror Sync panel did not surface the pending file deletion');
+        await invokeHost('approveMirrorSyncFile', { remotePath: tempRemotePath });
+        const deleteResult = await invokeHost('syncApprovedMirrorChanges');
         assertCondition(!deleteResult.docs.some((doc) => doc.path === tempRemotePath), 'Sync did not delete the temporary file from the extension tree');
 
         browserState = await waitForBrowserState(

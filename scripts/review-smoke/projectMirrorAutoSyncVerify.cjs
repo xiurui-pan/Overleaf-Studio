@@ -339,7 +339,12 @@ function requestJson(pathname, payload) {
                     const raw = Buffer.concat(chunks).toString('utf8');
                     const body = raw ? JSON.parse(raw) : {};
                     if (response.statusCode !== 200 || body.ok === false) {
-                        reject(new Error(body.error || raw || `Request failed with status ${response.statusCode}`));
+                        const details = [
+                            typeof body.error === 'string' ? body.error : JSON.stringify(body.error),
+                            body.stack,
+                            raw && raw !== '{}' ? raw : undefined,
+                        ].filter(Boolean).join('\n');
+                        reject(new Error(details || `Request failed with status ${response.statusCode}`));
                         return;
                     }
                     resolve(body.data);

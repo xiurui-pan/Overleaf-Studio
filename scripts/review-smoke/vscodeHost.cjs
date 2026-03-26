@@ -657,6 +657,11 @@ function getBridgeProvider() {
     return harness.vfs.clientManagerItem?.manager?.codexBridge;
 }
 
+function getMirrorSyncPanelProvider() {
+    const bridge = getBridgeProvider();
+    return bridge?.getMirrorSyncPanelProvider ? bridge.getMirrorSyncPanelProvider() : undefined;
+}
+
 function getMirrorSyncMode() {
     return vscode.workspace.getConfiguration(ROOT_NAME).get('mirrorSync.mode', 'legacy');
 }
@@ -674,6 +679,15 @@ async function getProjectExportRootPath() {
 
     const exportRoot = await bridge.getProjectExportRoot();
     return exportRoot.fsPath;
+}
+
+async function getMirrorSyncPanelSnapshot() {
+    const bridge = getBridgeProvider();
+    if (!bridge?.loadMirrorSyncPanelSnapshot) {
+        throw new Error('Codex bridge provider is unavailable');
+    }
+
+    return bridge.loadMirrorSyncPanelSnapshot();
 }
 
 async function waitForMirrorFile(payload) {
@@ -718,7 +732,10 @@ async function withPromptResponse(response, callback) {
 
 async function withWarningConfirmation(callback) {
     const original = vscode.window.showWarningMessage;
-    const replacement = async (_message, ...items) => items[0];
+    const replacement = async (_message, ...args) => {
+        const items = args.filter((item) => typeof item === 'string' || (item && typeof item.title === 'string'));
+        return items[0];
+    };
 
     try {
         vscode.window.showWarningMessage = replacement;
@@ -898,7 +915,7 @@ function readTreeItemLabel(item) {
     return '';
 }
 
-async function serializeTree(itemsPromise) {
+async function serializeTree(provider, itemsPromise) {
     const items = await Promise.resolve(itemsPromise);
     const nodes = [];
     for (const item of items) {
@@ -911,8 +928,8 @@ async function serializeTree(itemsPromise) {
             expanded: item.collapsibleState === vscode.TreeItemCollapsibleState.Expanded,
             children: [],
         };
-        if (item.contextValue !== 'reviewStatus' && item.collapsibleState !== vscode.TreeItemCollapsibleState.None) {
-            node.children = await serializeTree(harness.reviewPanel.getChildren(item));
+        if (item.collapsibleState !== vscode.TreeItemCollapsibleState.None) {
+            node.children = await serializeTree(provider, provider.getChildren(item));
         }
         nodes.push(node);
     }
@@ -922,7 +939,43 @@ async function serializeTree(itemsPromise) {
 async function getTreeSnapshot() {
     return {
         unsupportedReason: harness.reviewPanel.unsupportedReason,
-        tree: await serializeTree(harness.reviewPanel.getChildren()),
+        tree: await serializeTree(harness.reviewPanel, harness.reviewPanel.getChildren()),
+    };
+}
+
+async function getMirrorSyncTreeSnapshot() {
+    const provider = getMirrorSyncPanelProvider();
+    if (!provider) {
+        throw new Error('Mirror Sync panel provider is unavailable');
+    }
+
+    await provider.refresh();
+    return {
+        snapshot: await getMirrorSyncPanelSnapshot(),
+        tree: await serializeTree(provider, provider.getChildren()),
+    };
+}
+
+async function getMirrorSyncCodeLensSnapshot(remotePath) {
+    if (!remotePath) {
+        throw new Error('remotePath is required');
+    }
+
+    const exportRoot = await getProjectExportRootPath();
+    const relativePath = remotePath.replace(/^\//, '').split('/').join(path.sep);
+    const localPath = path.join(exportRoot, relativePath);
+    const document = await vscode.workspace.openTextDocument(vscode.Uri.file(localPath));
+    await vscode.window.showTextDocument(document, { preview: false });
+    await sleep(250);
+    const lenses = await vscode.commands.executeCommand('vscode.executeCodeLensProvider', document.uri);
+    return {
+        localPath,
+        lenses: (lenses || []).map((lens) => ({
+            title: lens.command?.title,
+            command: lens.command?.command,
+            startLine: lens.range?.start?.line,
+            endLine: lens.range?.end?.line,
+        })),
     };
 }
 
@@ -1031,6 +1084,18 @@ async function invokeAction(action, payload = {}) {
                 status: getMirrorSyncStatus(),
                 exportRoot: await getProjectExportRootPath(),
             };
+        case 'mirrorSyncPanelSnapshot':
+            return {
+                snapshot: await getMirrorSyncPanelSnapshot(),
+                exportRoot: await getProjectExportRootPath(),
+            };
+        case 'mirrorSyncTreeSnapshot':
+            return {
+                ...(await getMirrorSyncTreeSnapshot()),
+                exportRoot: await getProjectExportRootPath(),
+            };
+        case 'mirrorSyncCodeLensSnapshot':
+            return getMirrorSyncCodeLensSnapshot(payload.remotePath);
         case 'listDocs':
             return { docs: listProjectDocs() };
         case 'treeSnapshot':
@@ -1091,6 +1156,21 @@ async function invokeAction(action, payload = {}) {
                 files: getBridgeSnapshotFiles(),
                 selection: getSelectionInfo(),
             };
+        }
+        case 'copyBridgeMetadataPath': {
+            await vscode.commands.executeCommand(`${ROOT_NAME}.collaboration.copyBridgeMetadataPath`);
+            await sleep(250);
+            return {
+                clipboard: await vscode.env.clipboard.readText(),
+                exportRoot: await getProjectExportRootPath(),
+            };
+        }
+        case 'readBridgeMetadata': {
+            const bridge = getBridgeProvider();
+            if (!bridge?.readBridgeMetadata) {
+                throw new Error('Codex bridge provider is unavailable');
+            }
+            return bridge.readBridgeMetadata();
         }
         case 'setMirrorSyncMode': {
             const bridge = getBridgeProvider();
@@ -1304,6 +1384,81 @@ async function invokeAction(action, payload = {}) {
                 items: preview?.items || [],
             };
         }
+        case 'approveMirrorSyncTarget': {
+            const provider = getMirrorSyncPanelProvider();
+            if (!provider) {
+                throw new Error('Mirror Sync panel provider is unavailable');
+            }
+            await provider.refresh();
+            await provider.setTargetApproval(payload.target, true);
+            return {
+                ...(await getMirrorSyncTreeSnapshot()),
+                exportRoot: await getProjectExportRootPath(),
+            };
+        }
+        case 'clearMirrorSyncTargetApproval': {
+            const provider = getMirrorSyncPanelProvider();
+            if (!provider) {
+                throw new Error('Mirror Sync panel provider is unavailable');
+            }
+            await provider.refresh();
+            await provider.setTargetApproval(payload.target, false);
+            return {
+                ...(await getMirrorSyncTreeSnapshot()),
+                exportRoot: await getProjectExportRootPath(),
+            };
+        }
+        case 'approveMirrorSyncFile': {
+            const provider = getMirrorSyncPanelProvider();
+            if (!provider) {
+                throw new Error('Mirror Sync panel provider is unavailable');
+            }
+            await provider.refresh();
+            await provider.approveFile(payload.remotePath);
+            return {
+                ...(await getMirrorSyncTreeSnapshot()),
+                exportRoot: await getProjectExportRootPath(),
+            };
+        }
+        case 'clearMirrorSyncFileApproval': {
+            const provider = getMirrorSyncPanelProvider();
+            if (!provider) {
+                throw new Error('Mirror Sync panel provider is unavailable');
+            }
+            await provider.refresh();
+            await provider.clearFileApproval(payload.remotePath);
+            return {
+                ...(await getMirrorSyncTreeSnapshot()),
+                exportRoot: await getProjectExportRootPath(),
+            };
+        }
+        case 'openMirrorSyncTarget': {
+            const provider = getMirrorSyncPanelProvider();
+            if (!provider) {
+                throw new Error('Mirror Sync panel provider is unavailable');
+            }
+            await provider.openTarget(payload.target);
+            await sleep(250);
+            return {
+                selection: getSelectionInfo(),
+                activeDocument: vscode.window.activeTextEditor?.document.uri.fsPath,
+            };
+        }
+        case 'syncApprovedMirrorChanges': {
+            const provider = getMirrorSyncPanelProvider();
+            if (!provider) {
+                throw new Error('Mirror Sync panel provider is unavailable');
+            }
+            await provider.refresh();
+            const synced = await withWarningConfirmation(() => provider.syncApprovedTargets());
+            await sleep(500);
+            return {
+                synced,
+                docs: listProjectDocs(),
+                ...(await getMirrorSyncTreeSnapshot()),
+                exportRoot: await getProjectExportRootPath(),
+            };
+        }
         case 'syncProjectMirrorSelective': {
             await withQuickPickSelection(
                 payload.matchers || [],
@@ -1513,6 +1668,27 @@ function sendJson(response, statusCode, payload) {
     response.end(JSON.stringify(payload));
 }
 
+function serializeHostError(error) {
+    if (error instanceof Error) {
+        return {
+            error: error.message,
+            stack: error.stack,
+        };
+    }
+
+    try {
+        return {
+            error: JSON.stringify(error),
+            stack: undefined,
+        };
+    } catch {
+        return {
+            error: String(error),
+            stack: undefined,
+        };
+    }
+}
+
 function readRequestBody(request) {
     return new Promise((resolve, reject) => {
         const chunks = [];
@@ -1541,10 +1717,11 @@ async function handleRequest(request, response) {
         const result = await invokeAction(body.action, body.payload || {});
         sendJson(response, 200, { ok: true, data: result });
     } catch (error) {
+        const serialized = serializeHostError(error);
         sendJson(response, 500, {
             ok: false,
-            error: error instanceof Error ? error.message : String(error),
-            stack: error instanceof Error ? error.stack : undefined,
+            error: serialized.error,
+            stack: serialized.stack,
         });
     }
 }
