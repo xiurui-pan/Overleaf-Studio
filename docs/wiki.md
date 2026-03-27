@@ -429,9 +429,69 @@ The current protocol supports these request actions:
 
 - `refreshStatus`: ask the extension to rescan mirror state and write back the current sync snapshot.
 - `setApproval`: mark pending file/chunk targets as approved or cleared without opening the picker.
+- `exportReviews`: refresh and rewrite the review snapshot JSON so external agents can read thread/message/highlight metadata directly; each file now exposes `openThreads` and `resolvedThreads` separately.
 - `syncApproved`: request a reviewed sync for one or more approved files/chunks.
 - `keepLocal`: resolve an issue by pushing the local side.
 - `keepRemote`: resolve an issue by re-pulling the Overleaf side into the mirror.
+
+#### MCP Server
+
+The repository also ships a lightweight MCP server at `out/mcp/overleafBridgeMcp.js` (or `npm run mcp:bridge` after compile). It reads the same bridge metadata instead of authenticating to Overleaf by itself.
+
+- Start it inside the exported mirror, or pass `--bridge <path-to-.overleaf-workshop-bridge.json>`.
+- `resources/list` exposes project metadata plus `reviews`, `reviews/open`, and `reviews/resolved`.
+- `tools/list` exposes:
+  - `get_reviews`
+  - `refresh_status`
+  - `export_reviews`
+  - `set_approval`
+  - `sync_approved`
+  - `keep_local`
+  - `keep_remote`
+
+This keeps Codex / Claude / custom scripts on one bridge protocol: the VS Code extension remains the only holder of the live Overleaf session, while MCP clients operate through local JSON files and the file-based request/response channel.
+
+#### Codex / Claude Setup
+
+The fastest setup flow is:
+
+1. Open the Overleaf project in VS Code and run `Overleaf Workshop: Copy Bridge Metadata Path`.
+2. Build the extension once so `out/mcp/overleafBridgeMcp.js` exists.
+3. Register the MCP server in your coding agent CLI with the copied bridge path.
+
+Windows examples:
+
+```powershell
+codex mcp add overleaf-workshop-bridge -- "C:\Program Files (x86)\Nodist\bin\node.exe" "C:\path\to\Overleaf-Workshop\out\mcp\overleafBridgeMcp.js" --bridge "C:\path\to\.overleaf-workshop-bridge.json"
+```
+
+```powershell
+claude mcp add overleaf-workshop-bridge -- "C:\Program Files (x86)\Nodist\bin\node.exe" "C:\path\to\Overleaf-Workshop\out\mcp\overleafBridgeMcp.js" --bridge "C:\path\to\.overleaf-workshop-bridge.json"
+```
+
+Claude Code also accepts the equivalent JSON config via `--mcp-config`:
+
+```json
+{
+  "mcpServers": {
+    "overleaf-workshop-bridge": {
+      "command": "C:\\Program Files (x86)\\Nodist\\bin\\node.exe",
+      "args": [
+        "C:\\path\\to\\Overleaf-Workshop\\out\\mcp\\overleafBridgeMcp.js",
+        "--bridge",
+        "C:\\path\\to\\.overleaf-workshop-bridge.json"
+      ]
+    }
+  }
+}
+```
+
+Practical notes:
+
+- Use the `Copy Bridge Metadata Path` command instead of hand-guessing the bridge file.
+- On Windows, prefer a full `node.exe` path instead of bare `node`.
+- If your CLI or shell is sensitive to spaces in paths, use the same copied bridge path but switch to a short-path or wrapper command on your own machine.
+- The MCP server never reads Overleaf cookies directly; it only talks to the local bridge files exported by the extension.
 
 #### Binary and Non-text Files
 

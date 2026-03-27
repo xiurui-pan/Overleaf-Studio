@@ -125,7 +125,7 @@ export class ClientManager {
 
         this.chatViewer = new ChatViewProvider(this.vfs, this.publicId, this.context.extensionUri, this.socket);
         this.reviewPanel = new ReviewPanelProvider(this.vfs, this.context, this.socket);
-        this.codexBridge = new CodexBridgeProvider(this.vfs, this.context);
+        this.codexBridge = new CodexBridgeProvider(this.vfs, this.context, this.reviewPanel);
         this.status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 0);
         this.updateStatus();
     }

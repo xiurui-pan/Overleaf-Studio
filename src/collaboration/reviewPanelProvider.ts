@@ -20,6 +20,70 @@ type ReviewDecorationKind = 'openComment' | 'resolvedComment';
 type ReviewTreeItem = ReviewStatusItem | ReviewFileItem | ReviewBucketItem | ReviewThreadItem | ReviewMessageItem;
 type ReviewThreadReference = {threadId: string, docId?: string};
 
+export type ReviewExportMessage = {
+    messageId: string,
+    userId: string,
+    authorName: string,
+    content: string,
+    createdAt?: string,
+    editedAt?: string,
+};
+
+export type ReviewExportAnchor = {
+    located: boolean,
+    offset: number,
+    length: number,
+    startLine?: number,
+    startColumn?: number,
+    endLine?: number,
+    endColumn?: number,
+    quotedText: string,
+    beforeContext: string,
+    afterContext: string,
+    originalOffset: number,
+    originalQuotedText: string,
+};
+
+export type ReviewExportThread = {
+    threadId: string,
+    docId: string,
+    remotePath?: string,
+    resolved: boolean,
+    resolvedAt?: string,
+    resolvedByUserId?: string,
+    resolvedByName?: string,
+    createdAt?: string,
+    updatedAt?: string,
+    anchor: ReviewExportAnchor,
+    messages: ReviewExportMessage[],
+};
+
+export type ReviewExportFile = {
+    docId: string,
+    remotePath?: string,
+    localPath?: string,
+    threadCount: number,
+    openThreadCount: number,
+    resolvedThreadCount: number,
+    openThreads: ReviewExportThread[],
+    resolvedThreads: ReviewExportThread[],
+};
+
+export type ReviewExportSnapshot = {
+    formatVersion: 2,
+    exportedAt: string,
+    serverName: string,
+    projectId: string,
+    projectName: string,
+    exportRoot?: string,
+    unsupportedReason?: string,
+    fileCount: number,
+    threadCount: number,
+    openThreadCount: number,
+    resolvedThreadCount: number,
+    files: ReviewExportFile[],
+};
+
 const reviewDecorationOptions: {[kind in ReviewDecorationKind]: vscode.DecorationRenderOptions} = {
     openComment: {
         backgroundColor: new vscode.ThemeColor('editor.findMatchHighlightBackground'),
@@ -57,6 +121,48 @@ function offsetToRange(document: vscode.TextDocument, offset: number, quotedText
         document.positionAt(offset),
         document.positionAt(offset + quotedText.length),
     );
+}
+
+function formatUserName(user?: {first_name?: string, last_name?: string, email?: string}, fallback?: string) {
+    const name = [user?.first_name, user?.last_name].filter(Boolean).join(' ').trim();
+    return name || user?.email || fallback || 'Unknown user';
+}
+
+function normalizeTimestamp(value?: number | string) {
+    if (value === undefined) {
+        return undefined;
+    }
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) {
+        return undefined;
+    }
+    return date.toISOString();
+}
+
+function offsetToLineColumn(text: string, offset: number) {
+    const safeOffset = Math.max(0, Math.min(offset, text.length));
+    let line = 1;
+    let column = 1;
+    for (let index = 0; index < safeOffset; index += 1) {
+        if (text[index] === '\n') {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    return {line, column};
+}
+
+function offsetToExportPosition(document: vscode.TextDocument | undefined, text: string, offset: number) {
+    if (document) {
+        const position = document.positionAt(offset);
+        return {
+            line: position.line + 1,
+            column: position.character + 1,
+        };
+    }
+    return offsetToLineColumn(text, offset);
 }
 
 type QuotedMatchLocation = {
@@ -218,6 +324,10 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
     private lastSelectionThreadId?: string;
     private pendingSelectedFileDocId?: string;
     private treeExpansionEpoch = 0;
+    private reviewExportRevision = 0;
+    private reviewExportCacheKey?: string;
+    private reviewExportCache?: ReviewExportSnapshot;
+    private reviewExportTask?: Promise<ReviewExportSnapshot>;
 
     constructor(
         private readonly vfs: VirtualFileSystem,
@@ -345,8 +455,15 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
         }
 
         if (changed) {
+            this.markReviewExportDirty();
             this.scheduleAnchorSnapshotPersist();
         }
+    }
+
+    private markReviewExportDirty() {
+        this.reviewExportRevision += 1;
+        this.reviewExportCacheKey = undefined;
+        this.reviewExportCache = undefined;
     }
 
     private async pollForReviewChanges() {
@@ -391,6 +508,7 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
             this.unsupportedReason = vscode.l10n.t('Review data could not be loaded.');
         }
 
+        this.markReviewExportDirty();
         this.pruneAnchorSnapshots();
         await this.syncActiveReviewDocument(vscode.window.activeTextEditor);
         this.refreshTree();
@@ -635,6 +753,7 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
         }
 
         this.anchorSnapshots.set(key, nextSnapshot);
+        this.markReviewExportDirty();
         this.scheduleAnchorSnapshotPersist();
     }
 
@@ -1221,6 +1340,193 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
         editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
         await this.refreshDecorations();
         await this.revealThreadInReviewView(threadId);
+    }
+
+    private getLocalPathForExport(exportRoot: vscode.Uri | undefined, remotePath?: string) {
+        if (!exportRoot || !remotePath) {
+            return undefined;
+        }
+        const segments = remotePath.split('/').filter(Boolean);
+        return segments.length > 0 ? vscode.Uri.joinPath(exportRoot, ...segments).fsPath : exportRoot.fsPath;
+    }
+
+    private buildUnavailableReviewExport(exportRoot?: vscode.Uri, reason?: string): ReviewExportSnapshot {
+        return {
+            formatVersion: 2,
+            exportedAt: new Date().toISOString(),
+            serverName: this.vfs.serverName,
+            projectId: this.vfs.projectId,
+            projectName: this.vfs.projectName,
+            exportRoot: exportRoot?.fsPath,
+            unsupportedReason: reason || this.unsupportedReason || vscode.l10n.t('Review data is unavailable on this server or project.'),
+            fileCount: 0,
+            threadCount: 0,
+            openThreadCount: 0,
+            resolvedThreadCount: 0,
+            files: [],
+        };
+    }
+
+    async exportReviewSnapshot(options?: {exportRoot?: vscode.Uri, forceRefresh?: boolean}): Promise<ReviewExportSnapshot> {
+        const exportRoot = options?.exportRoot;
+        if (options?.forceRefresh) {
+            await this.initialize(true);
+        } else if (!this.initialized) {
+            await this.initialize();
+        }
+
+        const exportKey = `${this.reviewExportRevision}:${exportRoot?.fsPath || ''}:${this.unsupportedReason || ''}`;
+        if (!options?.forceRefresh && this.reviewExportCacheKey === exportKey && this.reviewExportCache) {
+            return this.reviewExportCache;
+        }
+        if (this.reviewExportTask) {
+            return this.reviewExportTask;
+        }
+
+        const task = (async () => {
+            if (this.unsupportedReason) {
+                const unavailable = this.buildUnavailableReviewExport(exportRoot, this.unsupportedReason);
+                this.reviewExportCacheKey = `${this.reviewExportRevision}:${exportRoot?.fsPath || ''}:${this.unsupportedReason || ''}`;
+                this.reviewExportCache = unavailable;
+                return unavailable;
+            }
+
+            const files: ReviewExportFile[] = [];
+            for (const docId of this.getDocumentIdsWithComments()) {
+                const resolvedDoc = this.tryResolveById(docId);
+                const remotePath = resolvedDoc?.path;
+                let document: vscode.TextDocument | undefined;
+                let documentText = this.documentTextSnapshots.get(docId) || '';
+
+                if (remotePath) {
+                    try {
+                        document = await vscode.workspace.openTextDocument(this.vfs.pathToUri(remotePath));
+                        documentText = document.getText();
+                        this.rememberDocumentTextSnapshot(docId, documentText);
+                    } catch {
+                        document = undefined;
+                    }
+                }
+
+                const comments = (this.reviewRecords[docId]?.comments || [])
+                    .slice()
+                    .sort((left, right) => this.getThreadSortValue(left) - this.getThreadSortValue(right));
+                const openThreads: ReviewExportThread[] = [];
+                const resolvedThreads: ReviewExportThread[] = [];
+                for (const comment of comments) {
+                    const thread = this.reviewThreads[comment.op.t] || comment.thread;
+                    if (!thread) {
+                        continue;
+                    }
+
+                    const location = document ? this.resolveCommentLocation(document, comment, docId, documentText) : (
+                        documentText ? this.resolvePreferredAnchorLocationFromText(docId, comment, documentText) : undefined
+                    );
+                    const anchorOffset = location?.offset ?? comment.op.p;
+                    const anchorLength = location?.length ?? comment.op.c.length;
+                    const anchorText = documentText ?
+                        documentText.slice(anchorOffset, anchorOffset + anchorLength) || comment.op.c :
+                        comment.op.c;
+                    const anchorContext = documentText ?
+                        buildQuotedContext(documentText, anchorOffset, anchorLength) :
+                        {
+                            beforeContext: this.getPreferredAnchorContext(docId, comment, comment.op.c).context.beforeContext || '',
+                            afterContext: this.getPreferredAnchorContext(docId, comment, comment.op.c).context.afterContext || '',
+                        };
+                    const startPosition = offsetToExportPosition(document, documentText, anchorOffset);
+                    const endPosition = offsetToExportPosition(document, documentText, anchorOffset + anchorLength);
+                    const threadMessages = thread.messages.map((message) => ({
+                        messageId: message.id,
+                        userId: message.user_id,
+                        authorName: formatUserName(message.user, message.user_id),
+                        content: message.content,
+                        createdAt: normalizeTimestamp(message.timestamp),
+                        editedAt: normalizeTimestamp(message.edited_at),
+                    }));
+                    const firstMessageTime = thread.messages[0]?.timestamp ?? comment.metadata.ts;
+                    const lastActivityTime = [
+                        ...thread.messages.flatMap((message) => [message.timestamp, message.edited_at]),
+                        comment.metadata.ts,
+                        thread.resolved_at,
+                    ].filter((value): value is number | string => value !== undefined)
+                        .map((value) => new Date(value).getTime())
+                        .filter((value) => !Number.isNaN(value))
+                        .sort((left, right) => right - left)[0];
+
+                    const exportedThread: ReviewExportThread = {
+                        threadId: comment.op.t,
+                        docId,
+                        remotePath,
+                        resolved: Boolean(thread.resolved),
+                        resolvedAt: normalizeTimestamp(thread.resolved_at),
+                        resolvedByUserId: thread.resolved_by_user_id,
+                        resolvedByName: thread.resolved_by_user || thread.resolved_by_user_id ?
+                            formatUserName(thread.resolved_by_user, thread.resolved_by_user_id) :
+                            undefined,
+                        createdAt: normalizeTimestamp(firstMessageTime),
+                        updatedAt: lastActivityTime ? new Date(lastActivityTime).toISOString() : undefined,
+                        anchor: {
+                            located: Boolean(location),
+                            offset: anchorOffset,
+                            length: anchorLength,
+                            startLine: startPosition.line,
+                            startColumn: startPosition.column,
+                            endLine: endPosition.line,
+                            endColumn: endPosition.column,
+                            quotedText: anchorText,
+                            beforeContext: anchorContext.beforeContext || '',
+                            afterContext: anchorContext.afterContext || '',
+                            originalOffset: comment.op.p,
+                            originalQuotedText: comment.op.c,
+                        },
+                        messages: threadMessages,
+                    };
+                    if (exportedThread.resolved) {
+                        resolvedThreads.push(exportedThread);
+                    } else {
+                        openThreads.push(exportedThread);
+                    }
+                }
+
+                files.push({
+                    docId,
+                    remotePath,
+                    localPath: this.getLocalPathForExport(exportRoot, remotePath),
+                    threadCount: openThreads.length + resolvedThreads.length,
+                    openThreadCount: openThreads.length,
+                    resolvedThreadCount: resolvedThreads.length,
+                    openThreads,
+                    resolvedThreads,
+                });
+            }
+
+            const snapshot: ReviewExportSnapshot = {
+                formatVersion: 2,
+                exportedAt: new Date().toISOString(),
+                serverName: this.vfs.serverName,
+                projectId: this.vfs.projectId,
+                projectName: this.vfs.projectName,
+                exportRoot: exportRoot?.fsPath,
+                unsupportedReason: this.unsupportedReason,
+                fileCount: files.length,
+                threadCount: files.reduce((count, file) => count + file.threadCount, 0),
+                openThreadCount: files.reduce((count, file) => count + file.openThreadCount, 0),
+                resolvedThreadCount: files.reduce((count, file) => count + file.resolvedThreadCount, 0),
+                files,
+            };
+            this.reviewExportCacheKey = `${this.reviewExportRevision}:${exportRoot?.fsPath || ''}:${this.unsupportedReason || ''}`;
+            this.reviewExportCache = snapshot;
+            return snapshot;
+        })();
+
+        this.reviewExportTask = task;
+        try {
+            return await task;
+        } finally {
+            if (this.reviewExportTask === task) {
+                this.reviewExportTask = undefined;
+            }
+        }
     }
 
     get triggers(): vscode.Disposable[] {

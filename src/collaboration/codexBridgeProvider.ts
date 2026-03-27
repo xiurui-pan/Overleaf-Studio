@@ -18,6 +18,7 @@ import {
     MirrorSyncCodeLensEntry,
     MirrorSyncCodeLensProvider,
 } from './mirrorSyncCodeLensProvider';
+import { ReviewExportSnapshot, ReviewPanelProvider } from './reviewPanelProvider';
 import { buildQuotedContext, findApproximateQuotedLocation, rebaseQuotedLocationThroughDiff } from './reviewQuotedLocation';
 
 type ActiveTarget = {
@@ -238,6 +239,19 @@ type BridgeMetadata = {
         selections: string,
         project: string,
     },
+    reviewSnapshot: BridgeReviewSnapshot,
+};
+
+type BridgeReviewSnapshot = {
+    formatVersion: 1,
+    bridgePath: string,
+    projectPath: string,
+    generatedAt: string,
+    fileCount: number,
+    threadCount: number,
+    openThreadCount: number,
+    resolvedThreadCount: number,
+    unavailableReason?: string,
 };
 
 type ReviewAnchorSnapshot = {
@@ -276,6 +290,11 @@ type BridgeRequest =
         approved: boolean,
         targets?: MirrorSyncPanelTarget[],
         remotePaths?: string[],
+    }
+    | {
+        id: string,
+        action: 'exportReviews',
+        forceRefresh?: boolean,
     };
 
 type BridgeResponse = {
@@ -283,6 +302,7 @@ type BridgeResponse = {
     ok: boolean,
     message: string,
     snapshot?: MirrorSyncPanelSnapshot,
+    reviewSnapshot?: BridgeReviewSnapshot,
 };
 
 type EnsureProjectMirrorOptions = {
@@ -367,6 +387,7 @@ export class CodexBridgeProvider {
     constructor(
         private readonly vfs: VirtualFileSystem,
         private readonly context: vscode.ExtensionContext,
+        private readonly reviewPanel?: ReviewPanelProvider,
     ) {
         this.mirrorStatusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, -3);
         this.mirrorOutputChannel = vscode.window.createOutputChannel(vscode.l10n.t('Overleaf Mirror Sync'));
@@ -724,6 +745,28 @@ export class CodexBridgeProvider {
                         };
                         break;
                     }
+                    case 'exportReviews': {
+                        const ensured = await this.ensureProjectMirrorReady({interactive: false});
+                        if (!ensured) {
+                            response = {
+                                id: parsed.id,
+                                ok: false,
+                                message: vscode.l10n.t('The local project mirror is unavailable.'),
+                                snapshot: await this.loadMirrorSyncPanelSnapshot().catch(() => undefined),
+                            };
+                            break;
+                        }
+
+                        const reviewSnapshot = await this.writeReviewSnapshotArtifacts(ensured.rootUri, parsed.forceRefresh);
+                        response = {
+                            id: parsed.id,
+                            ok: true,
+                            message: vscode.l10n.t('Review snapshot exported.'),
+                            snapshot: await this.loadMirrorSyncPanelSnapshot(),
+                            reviewSnapshot,
+                        };
+                        break;
+                    }
                 }
             } catch (error) {
                 response = {
@@ -744,7 +787,68 @@ export class CodexBridgeProvider {
         return vscode.Uri.joinPath(exportRoot, this.bridgeMetadataFileName);
     }
 
-    private async buildBridgeMetadata(exportRoot: vscode.Uri, manifest: SyncManifest): Promise<BridgeMetadata> {
+    private getProjectReviewSnapshotUri(exportRoot: vscode.Uri) {
+        return vscode.Uri.joinPath(exportRoot, '.overleaf-workshop-reviews.json');
+    }
+
+    private getBridgeReviewSnapshotUri(bridgeRoot: vscode.Uri) {
+        return vscode.Uri.joinPath(bridgeRoot, 'reviews.json');
+    }
+
+    private buildFallbackReviewSnapshot(exportRoot: vscode.Uri, reason: string): ReviewExportSnapshot {
+        return {
+            formatVersion: 2,
+            exportedAt: new Date().toISOString(),
+            serverName: this.vfs.serverName,
+            projectId: this.vfs.projectId,
+            projectName: this.vfs.projectName,
+            exportRoot: exportRoot.fsPath,
+            unsupportedReason: reason,
+            fileCount: 0,
+            threadCount: 0,
+            openThreadCount: 0,
+            resolvedThreadCount: 0,
+            files: [],
+        };
+    }
+
+    private async writeReviewSnapshotArtifacts(exportRoot: vscode.Uri, forceRefresh: boolean = false): Promise<BridgeReviewSnapshot> {
+        const bridgeRoot = await this.getBridgeProjectRoot();
+        const bridgeUri = this.getBridgeReviewSnapshotUri(bridgeRoot);
+        const projectUri = this.getProjectReviewSnapshotUri(exportRoot);
+        let snapshot: ReviewExportSnapshot;
+        try {
+            snapshot = this.reviewPanel ?
+                await this.reviewPanel.exportReviewSnapshot({exportRoot, forceRefresh}) :
+                this.buildFallbackReviewSnapshot(exportRoot, vscode.l10n.t('Review export is unavailable because the review panel is not attached.'));
+        } catch (error) {
+            snapshot = this.buildFallbackReviewSnapshot(
+                exportRoot,
+                error instanceof Error ? error.message : String(error),
+            );
+        }
+
+        const encoded = new TextEncoder().encode(JSON.stringify(snapshot, null, 2));
+        await vscode.workspace.fs.writeFile(bridgeUri, encoded);
+        await vscode.workspace.fs.writeFile(projectUri, encoded);
+        return {
+            formatVersion: 1,
+            bridgePath: bridgeUri.fsPath,
+            projectPath: projectUri.fsPath,
+            generatedAt: snapshot.exportedAt,
+            fileCount: snapshot.fileCount,
+            threadCount: snapshot.threadCount,
+            openThreadCount: snapshot.openThreadCount,
+            resolvedThreadCount: snapshot.resolvedThreadCount,
+            unavailableReason: snapshot.unsupportedReason,
+        };
+    }
+
+    private async buildBridgeMetadata(
+        exportRoot: vscode.Uri,
+        manifest: SyncManifest,
+        reviewSnapshot: BridgeReviewSnapshot,
+    ): Promise<BridgeMetadata> {
         const bridgeRoot = await this.getBridgeProjectRoot();
         const status = this.getMirrorSyncStatusSnapshot();
         return {
@@ -772,11 +876,13 @@ export class CodexBridgeProvider {
                 selections: vscode.Uri.joinPath(bridgeRoot, 'selections').fsPath,
                 project: vscode.Uri.joinPath(bridgeRoot, 'project-snapshot').fsPath,
             },
+            reviewSnapshot,
         };
     }
 
     private async writeBridgeMetadata(exportRoot: vscode.Uri, manifest: SyncManifest) {
-        const metadata = await this.buildBridgeMetadata(exportRoot, manifest);
+        const reviewSnapshot = await this.writeReviewSnapshotArtifacts(exportRoot);
+        const metadata = await this.buildBridgeMetadata(exportRoot, manifest, reviewSnapshot);
         const encoded = new TextEncoder().encode(JSON.stringify(metadata, null, 2));
         const bridgeRoot = await this.getBridgeProjectRoot();
         await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(bridgeRoot, 'bridge.json'), encoded);

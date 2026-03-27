@@ -157,6 +157,19 @@ function browserFileState(fileName) {
     ));
 }
 
+async function waitForBrowserFileState(fileName, predicate, description, timeoutMs = 60000) {
+    const startedAt = Date.now();
+    let lastState;
+    while (Date.now() - startedAt < timeoutMs) {
+        lastState = browserFileState(fileName);
+        if (predicate(lastState)) {
+            return lastState;
+        }
+        await sleep(1500);
+    }
+    throw new Error(`Timed out waiting for ${description}\nLast state: ${JSON.stringify(lastState)}`);
+}
+
 function requestJson(pathname, payload) {
     return new Promise((resolve, reject) => {
         const request = http.request(
@@ -235,6 +248,183 @@ async function waitForHostReady(timeoutMs = 120000) {
     throw new Error('Timed out waiting for the VS Code bridge host to start');
 }
 
+function parseMcpStructuredContent(result) {
+    if (result && result.structuredContent) {
+        return result.structuredContent;
+    }
+    const text = result?.content?.find((item) => item.type === 'text')?.text;
+    return text ? JSON.parse(text) : undefined;
+}
+
+function isRetryableBridgeError(message) {
+    const normalized = String(message || '').toLowerCase();
+    return [
+        'client network socket disconnected before secure tls connection was established',
+        'econnreset',
+        'etimedout',
+        'socket hang up',
+        'joinleaveepoch mismatch',
+    ].some((fragment) => normalized.includes(fragment));
+}
+
+async function sendBridgeRequest({
+    bridgeRequestPath,
+    bridgeResponsePath,
+    action,
+    payload = {},
+    description,
+    retryCount = 1,
+    retryDelayMs = 1500,
+}) {
+    let lastResponse;
+    let lastError;
+    for (let attempt = 1; attempt <= retryCount; attempt += 1) {
+        const requestId = `${action}-${Date.now()}-${attempt}`;
+        fs.writeFileSync(
+            bridgeRequestPath,
+            JSON.stringify({
+                id: requestId,
+                action,
+                ...payload,
+            }, null, 2),
+            'utf8',
+        );
+        lastResponse = await waitForJsonFile(
+            bridgeResponsePath,
+            description || `${action} response`,
+            (value) => value && value.id === requestId,
+        );
+        if (lastResponse.ok === true) {
+            return lastResponse;
+        }
+
+        lastError = new Error(lastResponse.message || `${action} failed`);
+        if (attempt < retryCount && isRetryableBridgeError(lastResponse.message)) {
+            await sleep(retryDelayMs);
+            continue;
+        }
+        throw lastError;
+    }
+
+    throw lastError || new Error(`${action} failed: ${JSON.stringify(lastResponse)}`);
+}
+
+function encodeMcpMessage(message) {
+    const body = Buffer.from(JSON.stringify(message), 'utf8');
+    const header = Buffer.from(`Content-Length: ${body.length}\r\n\r\n`, 'utf8');
+    return Buffer.concat([header, body]);
+}
+
+function createMcpFrameParser(onMessage) {
+    let buffer = Buffer.alloc(0);
+    return (chunk) => {
+        buffer = Buffer.concat([buffer, chunk]);
+        while (buffer.length > 0) {
+            let delimiterIndex = buffer.indexOf('\r\n\r\n');
+            let delimiterLength = 4;
+            if (delimiterIndex < 0) {
+                delimiterIndex = buffer.indexOf('\n\n');
+                delimiterLength = 2;
+            }
+            if (delimiterIndex < 0) {
+                return;
+            }
+
+            const headerText = buffer.subarray(0, delimiterIndex).toString('utf8');
+            const contentLengthMatch = headerText.match(/Content-Length:\s*(\d+)/i);
+            if (!contentLengthMatch) {
+                throw new Error(`MCP frame missing Content-Length header: ${headerText}`);
+            }
+            const contentLength = Number(contentLengthMatch[1]);
+            const bodyStart = delimiterIndex + delimiterLength;
+            const bodyEnd = bodyStart + contentLength;
+            if (buffer.length < bodyEnd) {
+                return;
+            }
+
+            const body = buffer.subarray(bodyStart, bodyEnd).toString('utf8');
+            buffer = buffer.subarray(bodyEnd);
+            onMessage(JSON.parse(body));
+        }
+    };
+}
+
+function startMcpClient(bridgeMetadataPath) {
+    const serverPath = path.join(repoRoot, 'out', 'mcp', 'overleafBridgeMcp.js');
+    const child = spawn(process.execPath, [serverPath, '--bridge', bridgeMetadataPath], {
+        cwd: repoRoot,
+        stdio: ['pipe', 'pipe', 'inherit'],
+    });
+
+    let nextId = 0;
+    const pending = new Map();
+    const handleChunk = createMcpFrameParser((message) => {
+        if (message.id === undefined || message.id === null) {
+            return;
+        }
+        const request = pending.get(message.id);
+        if (!request) {
+            return;
+        }
+        pending.delete(message.id);
+        if (message.error) {
+            request.reject(new Error(message.error.message || JSON.stringify(message.error)));
+            return;
+        }
+        request.resolve(message.result);
+    });
+    child.stdout.on('data', handleChunk);
+
+    child.on('exit', (code, signal) => {
+        for (const request of pending.values()) {
+            request.reject(new Error(`MCP server exited before replying (code=${code}, signal=${signal})`));
+        }
+        pending.clear();
+    });
+
+    const call = (method, params = undefined) => new Promise((resolve, reject) => {
+        const id = ++nextId;
+        pending.set(id, { resolve, reject });
+        child.stdin.write(encodeMcpMessage({
+            jsonrpc: '2.0',
+            id,
+            method,
+            params,
+        }));
+    });
+
+    const notify = (method, params = undefined) => {
+        child.stdin.write(encodeMcpMessage({
+            jsonrpc: '2.0',
+            method,
+            params,
+        }));
+    };
+
+    return {
+        async initialize() {
+            const result = await call('initialize', {
+                protocolVersion: '2024-11-05',
+                clientInfo: {
+                    name: 'project-bridge-verify',
+                    version: '1.0.0',
+                },
+                capabilities: {},
+            });
+            notify('notifications/initialized', {});
+            return result;
+        },
+        call,
+        async close() {
+            lines.close();
+            child.stdin.end();
+            if (!child.killed) {
+                child.kill();
+            }
+        },
+    };
+}
+
 function ensureExtensionAlias() {
     fs.mkdirSync(path.dirname(extensionAliasRoot), { recursive: true });
     if (fs.existsSync(extensionAliasRoot)) {
@@ -270,8 +460,12 @@ async function main() {
     );
 
     let bridgeTempRemotePath;
+    let mcpClient;
     const cleanup = async () => {
         try {
+            if (mcpClient) {
+                await mcpClient.close().catch(() => undefined);
+            }
             if (bridgeTempRemotePath) {
                 await invokeHost('deleteRemoteTextFile', { remotePath: bridgeTempRemotePath }).catch(() => undefined);
             }
@@ -351,6 +545,50 @@ async function main() {
             bridgeMetadata.exportMetadata.binaryPolicy.autoSyncBinary === false,
             'Bridge metadata is missing the binary sync policy',
         );
+        assertCondition(
+            bridgeMetadata.exportMetadata.reviewSnapshot &&
+            typeof bridgeMetadata.exportMetadata.reviewSnapshot.bridgePath === 'string' &&
+            typeof bridgeMetadata.exportMetadata.reviewSnapshot.projectPath === 'string',
+            'Bridge metadata is missing the review snapshot paths',
+        );
+        assertCondition(
+            fs.existsSync(bridgeMetadata.exportMetadata.reviewSnapshot.bridgePath) &&
+            fs.existsSync(bridgeMetadata.exportMetadata.reviewSnapshot.projectPath),
+            'Review snapshot JSON was not written to the bridge/export locations',
+        );
+
+        const initialReviewSnapshot = JSON.parse(
+            fs.readFileSync(bridgeMetadata.exportMetadata.reviewSnapshot.projectPath, 'utf8'),
+        );
+        assertCondition(initialReviewSnapshot.projectId === projectId, 'Review snapshot project id mismatch');
+        assertCondition(initialReviewSnapshot.formatVersion === 2, 'Review snapshot format version mismatch');
+        assertCondition(
+            Array.isArray(initialReviewSnapshot.files) && initialReviewSnapshot.files.length > 0,
+            'Review snapshot did not include any files',
+        );
+        assertCondition(
+            initialReviewSnapshot.files.every((file) => Array.isArray(file.openThreads) && Array.isArray(file.resolvedThreads)),
+            'Review snapshot did not separate open/resolved threads per file',
+        );
+        const baselineReviewThread = initialReviewSnapshot.files
+            .flatMap((file) => [...(file.openThreads || []), ...(file.resolvedThreads || [])])
+            .find((thread) => (thread.messages || []).some((message) => message.content === '邮箱需要改'));
+        assertCondition(baselineReviewThread, 'Review snapshot did not include the baseline thread');
+        assertCondition(
+            baselineReviewThread.remotePath === '/CV.tex',
+            'Review snapshot baseline thread path mismatch',
+        );
+        assertCondition(
+            (baselineReviewThread.messages || []).some((message) => message.authorName === 'Xiurui Pan'),
+            'Review snapshot baseline author mismatch',
+        );
+        assertCondition(
+            baselineReviewThread.anchor &&
+            typeof baselineReviewThread.anchor.offset === 'number' &&
+            typeof baselineReviewThread.anchor.startLine === 'number' &&
+            typeof baselineReviewThread.anchor.startColumn === 'number',
+            'Review snapshot baseline anchor is incomplete',
+        );
 
         const refreshRequestId = `bridge-refresh-${Date.now()}`;
         fs.writeFileSync(
@@ -365,6 +603,103 @@ async function main() {
         );
         assertCondition(refreshResponse.snapshot.status, 'Bridge refreshStatus response did not include a mirror sync snapshot');
 
+        const exportReviewsRequestId = `bridge-export-reviews-${Date.now()}`;
+        fs.writeFileSync(
+            bridgeMetadata.exportMetadata.bridgeRequestPath,
+            JSON.stringify({ id: exportReviewsRequestId, action: 'exportReviews', forceRefresh: true }, null, 2),
+            'utf8',
+        );
+        const exportReviewsResponse = await waitForJsonFile(
+            bridgeMetadata.exportMetadata.bridgeResponsePath,
+            'bridge exportReviews response',
+            (value) => value && value.id === exportReviewsRequestId,
+        );
+        assertCondition(exportReviewsResponse.ok === true, `Bridge exportReviews request failed: ${exportReviewsResponse.message}`);
+        assertCondition(
+            exportReviewsResponse.reviewSnapshot &&
+            fs.existsSync(exportReviewsResponse.reviewSnapshot.projectPath),
+            'Bridge exportReviews response did not expose the review snapshot path',
+        );
+        const refreshedReviewSnapshot = JSON.parse(
+            fs.readFileSync(exportReviewsResponse.reviewSnapshot.projectPath, 'utf8'),
+        );
+        assertCondition(
+            refreshedReviewSnapshot.threadCount >= 1 &&
+            refreshedReviewSnapshot.files.some((file) => file.remotePath === '/CV.tex') &&
+            refreshedReviewSnapshot.files.every((file) => Array.isArray(file.openThreads) && Array.isArray(file.resolvedThreads)),
+            'Bridge exportReviews snapshot content is incomplete',
+        );
+
+        mcpClient = startMcpClient(bridgeMetadata.exportMetadataPath);
+        const initializeResult = await mcpClient.initialize();
+        assertCondition(
+            initializeResult && initializeResult.serverInfo && initializeResult.serverInfo.name === 'overleaf-workshop-bridge',
+            'MCP initialize did not return the expected server info',
+        );
+        const mcpResources = await mcpClient.call('resources/list');
+        const resourceUris = (mcpResources.resources || []).map((resource) => resource.uri);
+        assertCondition(
+            resourceUris.includes('overleaf-workshop://project/metadata') &&
+            resourceUris.includes('overleaf-workshop://project/reviews') &&
+            resourceUris.includes('overleaf-workshop://project/reviews/open') &&
+            resourceUris.includes('overleaf-workshop://project/reviews/resolved'),
+            'MCP resources/list did not expose the expected bridge resources',
+        );
+
+        const openReviewResource = await mcpClient.call('resources/read', {
+            uri: 'overleaf-workshop://project/reviews/open',
+        });
+        const openReviewSnapshot = JSON.parse(openReviewResource.contents[0].text);
+        assertCondition(
+            openReviewSnapshot.openThreadCount >= 1 &&
+            openReviewSnapshot.files.every((file) => Array.isArray(file.openThreads) && file.resolvedThreads.length === 0),
+            'MCP open review resource did not isolate unresolved threads',
+        );
+
+        const resolvedReviewResource = await mcpClient.call('resources/read', {
+            uri: 'overleaf-workshop://project/reviews/resolved',
+        });
+        const resolvedReviewSnapshot = JSON.parse(resolvedReviewResource.contents[0].text);
+        assertCondition(
+            resolvedReviewSnapshot.resolvedThreadCount >= 1 &&
+            resolvedReviewSnapshot.files.every((file) => Array.isArray(file.resolvedThreads) && file.openThreads.length === 0),
+            'MCP resolved review resource did not isolate resolved threads',
+        );
+
+        const mcpTools = await mcpClient.call('tools/list');
+        const toolNames = (mcpTools.tools || []).map((tool) => tool.name);
+        assertCondition(
+            toolNames.includes('get_reviews') &&
+            toolNames.includes('refresh_status') &&
+            toolNames.includes('export_reviews'),
+            'MCP tools/list did not expose the expected bridge tools',
+        );
+
+        const getReviewsTool = parseMcpStructuredContent(await mcpClient.call('tools/call', {
+            name: 'get_reviews',
+            arguments: {
+                state: 'open',
+                remotePath: '/CV.tex',
+            },
+        }));
+        assertCondition(
+            getReviewsTool.openThreadCount >= 1 &&
+            getReviewsTool.files.every((file) => file.remotePath === '/CV.tex' && file.resolvedThreads.length === 0),
+            'MCP get_reviews did not return the filtered open-review snapshot',
+        );
+
+        const exportReviewsTool = parseMcpStructuredContent(await mcpClient.call('tools/call', {
+            name: 'export_reviews',
+            arguments: {
+                forceRefresh: true,
+            },
+        }));
+        assertCondition(
+            exportReviewsTool.reviewSnapshot &&
+            fs.existsSync(exportReviewsTool.reviewSnapshot.projectPath),
+            'MCP export_reviews did not return the regenerated review snapshot path',
+        );
+
         const bridgeStamp = new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14);
         const bridgeTempFileName = `codex-bridge-${bridgeStamp}.tex`;
         bridgeTempRemotePath = `/${bridgeTempFileName}`;
@@ -375,49 +710,40 @@ async function main() {
             '\\end{document}',
             '',
         ].join('\n'), 'utf8');
-        const approveRequestId = `bridge-approve-${bridgeStamp}`;
-        fs.writeFileSync(
-            bridgeMetadata.exportMetadata.bridgeRequestPath,
-            JSON.stringify({
-                id: approveRequestId,
-                action: 'setApproval',
+        const approveResponse = await sendBridgeRequest({
+            bridgeRequestPath: bridgeMetadata.exportMetadata.bridgeRequestPath,
+            bridgeResponsePath: bridgeMetadata.exportMetadata.bridgeResponsePath,
+            action: 'setApproval',
+            payload: {
                 approved: true,
                 remotePaths: [bridgeTempRemotePath],
-            }, null, 2),
-            'utf8',
-        );
-        const approveResponse = await waitForJsonFile(
-            bridgeMetadata.exportMetadata.bridgeResponsePath,
-            'bridge setApproval response',
-            (value) => value && value.id === approveRequestId,
-        );
+            },
+            description: 'bridge setApproval response',
+        });
         assertCondition(approveResponse.ok === true, `Bridge setApproval request failed: ${approveResponse.message}`);
         assertCondition(
             Array.isArray(approveResponse.snapshot?.approvedTargets) &&
             approveResponse.snapshot.approvedTargets.some((target) => target.remotePath === bridgeTempRemotePath),
             'Bridge setApproval response did not expose the approved mirror target',
         );
-        const syncRequestId = `bridge-sync-${bridgeStamp}`;
-        fs.writeFileSync(
-            bridgeMetadata.exportMetadata.bridgeRequestPath,
-            JSON.stringify({
-                id: syncRequestId,
-                action: 'syncApproved',
-            }, null, 2),
-            'utf8',
-        );
-        const syncResponse = await waitForJsonFile(
-            bridgeMetadata.exportMetadata.bridgeResponsePath,
-            'bridge syncApproved response',
-            (value) => value && value.id === syncRequestId,
-        );
+        const syncResponse = await sendBridgeRequest({
+            bridgeRequestPath: bridgeMetadata.exportMetadata.bridgeRequestPath,
+            bridgeResponsePath: bridgeMetadata.exportMetadata.bridgeResponsePath,
+            action: 'syncApproved',
+            description: 'bridge syncApproved response',
+            retryCount: 3,
+        });
         assertCondition(syncResponse.ok === true, `Bridge syncApproved request failed: ${syncResponse.message}`);
         const syncedBridgeFile = await invokeHost('readRemoteTextFile', { remotePath: bridgeTempRemotePath });
         assertCondition(
             typeof syncedBridgeFile.content === 'string' && syncedBridgeFile.content.includes(`[codex-bridge ${bridgeStamp}] sync-approved`),
             'Bridge syncApproved request did not update Overleaf',
         );
-        const bridgeBrowserState = browserFileState(bridgeTempFileName);
+        const bridgeBrowserState = await waitForBrowserFileState(
+            bridgeTempFileName,
+            (state) => state.fileVisible && state.bodyText.includes(`[codex-bridge ${bridgeStamp}] sync-approved`),
+            'bridge syncApproved browser state',
+        );
         assertCondition(
             bridgeBrowserState.fileVisible && bridgeBrowserState.bodyText.includes(`[codex-bridge ${bridgeStamp}] sync-approved`),
             'Bridge syncApproved request did not show up in the browser editor',
@@ -445,6 +771,8 @@ async function main() {
             bridgeRootMetadataPath: bridgeMetadata.bridgeMetadataPath,
             bridgeRequestPath: bridgeMetadata.exportMetadata.bridgeRequestPath,
             bridgeResponsePath: bridgeMetadata.exportMetadata.bridgeResponsePath,
+            reviewSnapshotPath: bridgeMetadata.exportMetadata.reviewSnapshot.projectPath,
+            sharedReviewSnapshotPath: bridgeMetadata.exportMetadata.reviewSnapshot.bridgePath,
             sampleDocs: sampleDocs.map((doc) => doc.path),
             status: 'passed',
         };

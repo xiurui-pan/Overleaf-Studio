@@ -1136,6 +1136,7 @@
     "vscode:prepublish": "npm run compile",
     "update-l10n": "npx @vscode/l10n-dev export -o ./l10n ./src",
     "compile": "tsc -p ./ && cd views/chat-view && npm run build",
+    "mcp:bridge": "node ./out/mcp/overleafBridgeMcp.js",
     "watch": "tsc -watch -p ./",
     "pretest": "npm run compile && npm run lint",
     "lint": "eslint src --ext ts",
