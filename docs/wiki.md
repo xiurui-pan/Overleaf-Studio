@@ -462,7 +462,7 @@ The fastest setup flow is:
 Windows examples:
 
 ```powershell
-codex mcp add overleaf-workshop-bridge -- "C:\Program Files (x86)\Nodist\bin\node.exe" "C:\path\to\Overleaf-Workshop\out\mcp\overleafBridgeMcp.js" --bridge "C:\path\to\.overleaf-workshop-bridge.json"
+codex mcp add overleaf-workshop-bridge -- cmd.exe /c "C:\path\to\Overleaf-Workshop\scripts\mcp\overleafBridgeMcp.cmd" --bridge "C:\path\to\.overleaf-workshop-bridge.json"
 ```
 
 ```powershell
@@ -489,7 +489,8 @@ Claude Code also accepts the equivalent JSON config via `--mcp-config`:
 Practical notes:
 
 - Use the `Copy Bridge Metadata Path` command instead of hand-guessing the bridge file.
-- On Windows, prefer a full `node.exe` path instead of bare `node`.
+- On Windows, Codex CLI is more reliable when it launches `scripts\mcp\overleafBridgeMcp.cmd`, while Claude Code works well with a direct `node.exe` path.
+- The Codex wrapper resolves `node.exe` from common Windows installs and forwards `--bridge` or any future MCP server arguments unchanged.
 - If your CLI or shell is sensitive to spaces in paths, use the same copied bridge path but switch to a short-path or wrapper command on your own machine.
 - The MCP server never reads Overleaf cookies directly; it only talks to the local bridge files exported by the extension.
 

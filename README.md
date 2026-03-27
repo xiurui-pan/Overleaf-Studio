@@ -82,14 +82,14 @@ While browsing sync chunks, a larger live diff preview opens beside the picker s
 
 There is now a lightweight MCP server at `out/mcp/overleafBridgeMcp.js` (`npm run mcp:bridge`) that sits on top of those same bridge files. Point it at `.overleaf-workshop-bridge.json` or run it inside the exported project mirror, and MCP clients can read project metadata, fetch `openThreads` / `resolvedThreads`, refresh/export review snapshots, or call the reviewed-sync bridge actions without touching cookies directly.
 
-To wire it into coding agents, first use the extension command `Copy Bridge Metadata Path`, then register the MCP server with your CLI of choice. For example:
+To wire it into coding agents, first use the extension command `Copy Bridge Metadata Path`, then register the MCP server with your CLI of choice. On Windows, Codex CLI is most reliable when it launches the included batch wrapper instead of a direct `node.exe` path:
 
 ```powershell
-codex mcp add overleaf-workshop-bridge -- "C:\Program Files (x86)\Nodist\bin\node.exe" "C:\path\to\Overleaf-Workshop\out\mcp\overleafBridgeMcp.js" --bridge "C:\path\to\.overleaf-workshop-bridge.json"
+codex mcp add overleaf-workshop-bridge -- cmd.exe /c "C:\path\to\Overleaf-Workshop\scripts\mcp\overleafBridgeMcp.cmd" --bridge "C:\path\to\.overleaf-workshop-bridge.json"
 claude mcp add overleaf-workshop-bridge -- "C:\Program Files (x86)\Nodist\bin\node.exe" "C:\path\to\Overleaf-Workshop\out\mcp\overleafBridgeMcp.js" --bridge "C:\path\to\.overleaf-workshop-bridge.json"
 ```
 
-On Windows, prefer a full `node.exe` path instead of bare `node`, and if your MCP client is sensitive to spaces in paths, use the copied bridge path exactly as provided or a short-path / wrapper variant on your own machine.
+The Codex wrapper resolves `node.exe` from common Windows installs and forwards any extra arguments, so you can also register it without `--bridge` and rely on automatic bridge discovery when you run Codex inside an exported mirror. If your MCP client is sensitive to spaces in paths, use the copied bridge path exactly as provided or a short-path / wrapper variant on your own machine.
 For more details, see [docs/wiki.md](./docs/wiki.md#review-panel-and-comments) and [docs/wiki.md](./docs/wiki.md#ai-bridge-and-reviewed-mirror-sync).
 
 ### How to Login with Cookies

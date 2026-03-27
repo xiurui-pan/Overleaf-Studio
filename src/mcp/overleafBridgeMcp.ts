@@ -138,6 +138,8 @@ const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 const HEADER_DELIMITER = Buffer.from('\r\n\r\n');
 const DOUBLE_NEWLINE_DELIMITER = Buffer.from('\n\n');
 
+type TransportMode = 'header' | 'line';
+
 function delay(ms: number) {
     return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -220,9 +222,18 @@ class OverleafBridgeMcpServer {
     private readonly packageVersion = loadPackageVersion();
     private requestCounter = 0;
     private metadataPath?: string;
+    private transportMode: TransportMode = 'header';
 
     constructor(private readonly options: {bridgePath?: string}) {
         this.metadataPath = this.resolveMetadataPath(options.bridgePath);
+    }
+
+    setTransportMode(mode: TransportMode) {
+        this.transportMode = mode;
+    }
+
+    getTransportMode() {
+        return this.transportMode;
     }
 
     private resolveMetadataPath(explicitPath?: string) {
@@ -581,9 +592,15 @@ class OverleafBridgeMcpServer {
     }
 
     private sendResponse(response: JsonRpcResponse) {
-        const body = Buffer.from(JSON.stringify(response), 'utf8');
-        const header = Buffer.from(`Content-Length: ${body.byteLength}\r\n\r\n`, 'utf8');
-        process.stdout.write(Buffer.concat([header, body]));
+        const body = JSON.stringify(response);
+        if (this.transportMode === 'line') {
+            process.stdout.write(`${body}\n`);
+            return;
+        }
+
+        const encoded = Buffer.from(body, 'utf8');
+        const header = Buffer.from(`Content-Length: ${encoded.byteLength}\r\n\r\n`, 'utf8');
+        process.stdout.write(Buffer.concat([header, encoded]));
     }
 
     private sendResult(id: JsonRpcId, result: unknown) {
@@ -711,7 +728,7 @@ function parseHeaderContentLength(headerText: string) {
     return Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
-function writeProtocolError(message: string) {
+function writeProtocolError(message: string, transportMode: TransportMode) {
     const response: JsonRpcResponse = {
         jsonrpc: '2.0',
         id: null,
@@ -720,9 +737,56 @@ function writeProtocolError(message: string) {
             message,
         },
     };
-    const body = Buffer.from(JSON.stringify(response), 'utf8');
-    const header = Buffer.from(`Content-Length: ${body.byteLength}\r\n\r\n`, 'utf8');
-    process.stdout.write(Buffer.concat([header, body]));
+    const body = JSON.stringify(response);
+    if (transportMode === 'line') {
+        process.stdout.write(`${body}\n`);
+        return;
+    }
+    const encoded = Buffer.from(body, 'utf8');
+    const header = Buffer.from(`Content-Length: ${encoded.byteLength}\r\n\r\n`, 'utf8');
+    process.stdout.write(Buffer.concat([header, encoded]));
+}
+
+function detectTransportMode(buffer: Buffer): TransportMode | undefined {
+    const trimmed = buffer.toString('utf8').trimStart();
+    if (!trimmed) {
+        return undefined;
+    }
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        return 'line';
+    }
+    if (/^content-length\s*:/i.test(trimmed)) {
+        return 'header';
+    }
+    return undefined;
+}
+
+function consumeLineJsonMessages(
+    buffer: Buffer,
+    onMessage: (message: JsonRpcRequest) => void,
+    onError: (message: string) => void,
+) {
+    let remaining = buffer;
+    while (remaining.length > 0) {
+        const newlineIndex = remaining.indexOf('\n');
+        if (newlineIndex < 0) {
+            break;
+        }
+
+        const line = remaining.subarray(0, newlineIndex).toString('utf8').trim();
+        remaining = remaining.subarray(newlineIndex + 1);
+        if (!line) {
+            continue;
+        }
+
+        try {
+            onMessage(JSON.parse(line) as JsonRpcRequest);
+        } catch (error) {
+            onError(error instanceof Error ? error.message : String(error));
+        }
+    }
+
+    return remaining;
 }
 
 async function main() {
@@ -733,6 +797,24 @@ async function main() {
         const nextChunk = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
         buffer = Buffer.concat([buffer, nextChunk]);
 
+        const transportMode = detectTransportMode(buffer);
+        if (transportMode) {
+            server.setTransportMode(transportMode);
+        }
+
+        if (server.getTransportMode() === 'line') {
+            buffer = consumeLineJsonMessages(
+                buffer,
+                (message) => {
+                    void server.handleMessage(message);
+                },
+                (message) => {
+                    writeProtocolError(message, 'line');
+                },
+            );
+            return;
+        }
+
         while (buffer.length > 0) {
             const delimiter = findHeaderDelimiter(buffer);
             if (!delimiter) {
@@ -742,7 +824,7 @@ async function main() {
             const headerText = buffer.subarray(0, delimiter.index).toString('utf8');
             const contentLength = parseHeaderContentLength(headerText);
             if (contentLength === undefined) {
-                writeProtocolError('Missing Content-Length header.');
+                writeProtocolError('Missing Content-Length header.', 'header');
                 buffer = Buffer.alloc(0);
                 return;
             }
@@ -760,7 +842,7 @@ async function main() {
                 const message = JSON.parse(payloadText) as JsonRpcRequest;
                 void server.handleMessage(message);
             } catch (error) {
-                writeProtocolError(error instanceof Error ? error.message : String(error));
+                writeProtocolError(error instanceof Error ? error.message : String(error), 'header');
             }
         }
     });
