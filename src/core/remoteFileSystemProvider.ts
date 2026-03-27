@@ -883,6 +883,9 @@ export class VirtualFileSystem extends vscode.Disposable {
             } else {
                 const [entityType, entityId, newParentFolderId] = [oldPath.fileType, oldPath.fileEntity._id, newPath.parentFolder._id];
                 res = await this.api.moveEntity(identity, this.projectId, entityType, entityId, newParentFolderId);
+                if (res?.type === 'success' && oldPath.fileName !== newPath.fileName) {
+                    res = await this.api.renameEntity(identity, this.projectId, entityType, entityId, newPath.fileName);
+                }
             }
             // update local cache
             if (res?.type==='success') {

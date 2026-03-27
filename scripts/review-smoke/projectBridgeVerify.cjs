@@ -6,6 +6,7 @@ const { spawn, spawnSync } = require('child_process');
 
 const repoRoot = path.resolve(__dirname, '..', '..');
 const projectId = process.env.OVERLEAF_PROJECT_ID;
+const projectUrl = `https://www.overleaf.com/project/${projectId}`;
 const cookieHeaderFromEnv = process.env.OVERLEAF_COOKIE_HEADER;
 const browserSession = process.env.OVERLEAF_BROWSER_SESSION || 'overleaf';
 const reviewHostPort = Number(process.env.REVIEW_HOST_PORT || '43189');
@@ -36,6 +37,26 @@ function assertCondition(condition, message) {
 
 function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForJsonFile(filePath, description, predicate, timeoutMs = 45000) {
+    const startedAt = Date.now();
+    let lastValue;
+    while (Date.now() - startedAt < timeoutMs) {
+        if (fs.existsSync(filePath)) {
+            try {
+                lastValue = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+                if (predicate(lastValue)) {
+                    return lastValue;
+                }
+            } catch (_error) {
+                // Keep polling while the bridge rewrites the JSON file.
+            }
+        }
+        await sleep(1000);
+    }
+
+    throw new Error(`Timed out waiting for ${description}\nLast value: ${JSON.stringify(lastValue)}`);
 }
 
 function runPowerShellFile(scriptPath, args, options = {}) {
@@ -104,6 +125,36 @@ function browserGetCookieHeader() {
         }`,
     );
     return parseRunCodeResult(output);
+}
+
+function browserFileState(fileName) {
+    return parseRunCodeResult(runBrowserCode(
+        `async function(page) {
+            await page.goto(${JSON.stringify(projectUrl)});
+            await page.waitForLoadState('domcontentloaded');
+            await page.waitForTimeout(1500);
+            const fileTreeTab = page.getByText('File tree', { exact: true }).first();
+            if (await fileTreeTab.count()) {
+                await fileTreeTab.click({ timeout: 30000 });
+                await page.waitForTimeout(500);
+            }
+            const fileMatches = page.getByText(${JSON.stringify(fileName)}, { exact: true });
+            let fileVisible = false;
+            for (let index = 0; index < await fileMatches.count(); index += 1) {
+                const candidate = fileMatches.nth(index);
+                if (await candidate.isVisible()) {
+                    await candidate.click({ timeout: 30000 });
+                    await page.waitForTimeout(1200);
+                    fileVisible = true;
+                    break;
+                }
+            }
+            return {
+                fileVisible,
+                bodyText: await page.evaluate(() => document.body.innerText),
+            };
+        }`,
+    ));
 }
 
 function requestJson(pathname, payload) {
@@ -218,8 +269,12 @@ async function main() {
         },
     );
 
+    let bridgeTempRemotePath;
     const cleanup = async () => {
         try {
+            if (bridgeTempRemotePath) {
+                await invokeHost('deleteRemoteTextFile', { remotePath: bridgeTempRemotePath }).catch(() => undefined);
+            }
             await invokeHost('shutdown');
         } catch (_error) {
             // The host may already be gone.
@@ -283,6 +338,66 @@ async function main() {
             fs.existsSync(path.dirname(bridgeMetadata.bridgeMetadataPath)),
             'Bridge metadata snapshot directories were not recorded',
         );
+        assertCondition(
+            typeof bridgeMetadata.exportMetadata.bridgeRequestPath === 'string' &&
+            typeof bridgeMetadata.exportMetadata.bridgeResponsePath === 'string',
+            'Bridge metadata is missing the bridge request/response paths',
+        );
+        assertCondition(
+            bridgeMetadata.exportMetadata.binaryPolicy &&
+            bridgeMetadata.exportMetadata.binaryPolicy.renameExistingBinary === true,
+            'Bridge metadata is missing the binary sync policy',
+        );
+
+        const refreshRequestId = `bridge-refresh-${Date.now()}`;
+        fs.writeFileSync(
+            bridgeMetadata.exportMetadata.bridgeRequestPath,
+            JSON.stringify({ id: refreshRequestId, action: 'refreshStatus' }, null, 2),
+            'utf8',
+        );
+        const refreshResponse = await waitForJsonFile(
+            bridgeMetadata.exportMetadata.bridgeResponsePath,
+            'bridge refreshStatus response',
+            (value) => value && value.id === refreshRequestId && value.ok === true && value.snapshot,
+        );
+        assertCondition(refreshResponse.snapshot.status, 'Bridge refreshStatus response did not include a mirror sync snapshot');
+
+        const bridgeStamp = new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14);
+        const bridgeTempFileName = `codex-bridge-${bridgeStamp}.tex`;
+        bridgeTempRemotePath = `/${bridgeTempFileName}`;
+        fs.writeFileSync(path.join(exportRoot, bridgeTempFileName), [
+            '\\documentclass{article}',
+            '\\begin{document}',
+            `% [codex-bridge ${bridgeStamp}] sync-approved`,
+            '\\end{document}',
+            '',
+        ].join('\n'), 'utf8');
+        const syncRequestId = `bridge-sync-${bridgeStamp}`;
+        fs.writeFileSync(
+            bridgeMetadata.exportMetadata.bridgeRequestPath,
+            JSON.stringify({
+                id: syncRequestId,
+                action: 'syncApproved',
+                remotePaths: [bridgeTempRemotePath],
+            }, null, 2),
+            'utf8',
+        );
+        const syncResponse = await waitForJsonFile(
+            bridgeMetadata.exportMetadata.bridgeResponsePath,
+            'bridge syncApproved response',
+            (value) => value && value.id === syncRequestId,
+        );
+        assertCondition(syncResponse.ok === true, `Bridge syncApproved request failed: ${syncResponse.message}`);
+        const syncedBridgeFile = await invokeHost('readRemoteTextFile', { remotePath: bridgeTempRemotePath });
+        assertCondition(
+            typeof syncedBridgeFile.content === 'string' && syncedBridgeFile.content.includes(`[codex-bridge ${bridgeStamp}] sync-approved`),
+            'Bridge syncApproved request did not update Overleaf',
+        );
+        const bridgeBrowserState = browserFileState(bridgeTempFileName);
+        assertCondition(
+            bridgeBrowserState.fileVisible && bridgeBrowserState.bodyText.includes(`[codex-bridge ${bridgeStamp}] sync-approved`),
+            'Bridge syncApproved request did not show up in the browser editor',
+        );
 
         const projectBridge = await invokeHost('bridgeSnapshot', { kind: 'project' });
         assertCondition(projectBridge.snapshotUri && fs.existsSync(projectBridge.snapshotUri), 'Project Codex snapshot was not created');
@@ -304,6 +419,8 @@ async function main() {
             codexSnapshotPath: projectBridge.snapshotUri,
             bridgeMetadataPath: bridgeMetadata.exportMetadataPath,
             bridgeRootMetadataPath: bridgeMetadata.bridgeMetadataPath,
+            bridgeRequestPath: bridgeMetadata.exportMetadata.bridgeRequestPath,
+            bridgeResponsePath: bridgeMetadata.exportMetadata.bridgeResponsePath,
             sampleDocs: sampleDocs.map((doc) => doc.path),
             status: 'passed',
         };

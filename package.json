@@ -506,6 +506,12 @@
         "category": "%extension.displayName%"
       },
       {
+        "command": "overleaf-workshop.collaboration.openMirrorSyncIssue",
+        "title": "%commands.collaboration.openMirrorSyncIssue.title%",
+        "enablement": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
+        "category": "%extension.displayName%"
+      },
+      {
         "command": "overleaf-workshop.collaboration.approveMirrorSyncTarget",
         "title": "%commands.collaboration.approveMirrorSyncTarget.title%",
         "enablement": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
@@ -526,6 +532,18 @@
       {
         "command": "overleaf-workshop.collaboration.clearMirrorSyncFileApproval",
         "title": "%commands.collaboration.clearMirrorSyncFileApproval.title%",
+        "enablement": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
+        "category": "%extension.displayName%"
+      },
+      {
+        "command": "overleaf-workshop.collaboration.keepLocalMirrorIssue",
+        "title": "%commands.collaboration.keepLocalMirrorIssue.title%",
+        "enablement": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
+        "category": "%extension.displayName%"
+      },
+      {
+        "command": "overleaf-workshop.collaboration.keepRemoteMirrorIssue",
+        "title": "%commands.collaboration.keepRemoteMirrorIssue.title%",
         "enablement": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
         "category": "%extension.displayName%"
       }
@@ -1047,6 +1065,21 @@
         {
           "command": "overleaf-workshop.collaboration.clearMirrorSyncTargetApproval",
           "when": "view == overleaf-workshop.mirrorSync && viewItem == mirrorSyncTarget",
+          "group": "navigation@3"
+        },
+        {
+          "command": "overleaf-workshop.collaboration.openMirrorSyncIssue",
+          "when": "view == overleaf-workshop.mirrorSync && (viewItem == mirrorSyncIssueConflict || viewItem == mirrorSyncIssueStale || viewItem == mirrorSyncIssueUnsupported)",
+          "group": "navigation@1"
+        },
+        {
+          "command": "overleaf-workshop.collaboration.keepLocalMirrorIssue",
+          "when": "view == overleaf-workshop.mirrorSync && (viewItem == mirrorSyncIssueConflict || viewItem == mirrorSyncIssueStale)",
+          "group": "navigation@2"
+        },
+        {
+          "command": "overleaf-workshop.collaboration.keepRemoteMirrorIssue",
+          "when": "view == overleaf-workshop.mirrorSync && (viewItem == mirrorSyncIssueConflict || viewItem == mirrorSyncIssueStale)",
           "group": "navigation@3"
         }
       ]

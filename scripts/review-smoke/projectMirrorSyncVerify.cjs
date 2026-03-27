@@ -517,6 +517,82 @@ async function main() {
         );
         assertCondition(browserState.bodyText.includes(updatedMarker), 'Browser editor did not show the updated synced content');
 
+        const remoteConflictMarker = `[codex-sync-test 2026-03-26 ${stamp}] remote-conflict`;
+        const localConflictMarker = `[codex-sync-test 2026-03-26 ${stamp}] local-conflict`;
+        await invokeHost('writeRemoteTextFile', {
+            remotePath: tempRemotePath,
+            content: [
+                '\\documentclass{article}',
+                '\\begin{document}',
+                remoteConflictMarker,
+                '\\end{document}',
+                '',
+            ].join('\n'),
+        });
+        fs.writeFileSync(tempFilePath, [
+            '\\documentclass{article}',
+            '\\begin{document}',
+            localConflictMarker,
+            '\\end{document}',
+            '',
+        ].join('\n'), 'utf8');
+        const conflictPanel = await invokeHost('mirrorSyncPanelSnapshot');
+        const conflictIssue = ((conflictPanel.snapshot?.issueGroups || []).find((group) => group.id === 'conflicts')?.items || [])
+            .find((item) => item.remotePath === tempRemotePath);
+        assertCondition(conflictIssue && conflictIssue.kind === 'conflict', 'Mirror Sync panel did not surface a conflict issue for the diverged temp file');
+        const conflictOpen = await invokeHost('openMirrorSyncIssue', { issue: conflictIssue });
+        assertCondition(
+            conflictOpen.activeDocument && conflictOpen.activeDocument.endsWith(tempFileName),
+            'Open Mirror Issue did not focus the conflicted local mirror file',
+        );
+        const keepLocalResult = await invokeHost('keepLocalMirrorIssue', { issue: conflictIssue });
+        assertCondition(keepLocalResult.kept === true, 'Keep Local Version did not apply the conflicted local mirror file');
+        browserState = await waitForBrowserState(
+            () => browserFileState(tempFileName, true),
+            (state) => state.fileVisible && state.bodyText.includes(localConflictMarker) && !state.bodyText.includes(remoteConflictMarker),
+            'keep-local conflict resolution in browser',
+            45000,
+        );
+        assertCondition(browserState.bodyText.includes(localConflictMarker), 'Browser editor did not show the Keep Local conflict resolution');
+
+        const remoteKeepMarker = `[codex-sync-test 2026-03-26 ${stamp}] keep-remote`;
+        const localDiscardMarker = `[codex-sync-test 2026-03-26 ${stamp}] local-discard`;
+        await invokeHost('writeRemoteTextFile', {
+            remotePath: tempRemotePath,
+            content: [
+                '\\documentclass{article}',
+                '\\begin{document}',
+                remoteKeepMarker,
+                '\\end{document}',
+                '',
+            ].join('\n'),
+        });
+        fs.writeFileSync(tempFilePath, [
+            '\\documentclass{article}',
+            '\\begin{document}',
+            localDiscardMarker,
+            '\\end{document}',
+            '',
+        ].join('\n'), 'utf8');
+        const keepRemotePanel = await invokeHost('mirrorSyncPanelSnapshot');
+        const keepRemoteIssue = ((keepRemotePanel.snapshot?.issueGroups || []).find((group) => group.id === 'conflicts')?.items || [])
+            .find((item) => item.remotePath === tempRemotePath);
+        assertCondition(keepRemoteIssue, 'Mirror Sync panel did not expose the second conflict for Keep Overleaf');
+        const keepRemoteResult = await invokeHost('keepRemoteMirrorIssue', { issue: keepRemoteIssue });
+        assertCondition(keepRemoteResult.kept === true, 'Keep Overleaf Version did not refresh the conflicted mirror file');
+        const keptRemoteContent = fs.readFileSync(tempFilePath, 'utf8');
+        assertCondition(
+            keptRemoteContent.includes(remoteKeepMarker) && !keptRemoteContent.includes(localDiscardMarker),
+            'Keep Overleaf Version did not replace the local mirror content',
+        );
+        browserState = await waitForBrowserState(
+            () => browserFileState(tempFileName, true),
+            (state) => state.fileVisible && state.bodyText.includes(remoteKeepMarker) && !state.bodyText.includes(localDiscardMarker),
+            'keep-remote conflict resolution in browser',
+            45000,
+        );
+        assertCondition(browserState.bodyText.includes(remoteKeepMarker), 'Browser editor did not retain the Overleaf version after Keep Overleaf');
+
         baselineThread = (await invokeHost('baseline')).thread;
         assertCondition(baselineThread && baselineThread.docPath === '/CV.tex', 'Failed to resolve the baseline review thread');
         const cvPath = path.join(exportRoot, 'CV.tex');

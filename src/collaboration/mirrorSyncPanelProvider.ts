@@ -15,9 +15,10 @@ export type MirrorSyncStatusSnapshot = {
 };
 
 export type MirrorSyncPanelTarget = {
-    kind: 'update' | 'create' | 'delete',
+    kind: 'update' | 'create' | 'rename' | 'delete',
     remotePath: string,
     blockId?: string,
+    previousRemotePath?: string,
 };
 
 export type MirrorSyncPanelTargetSnapshot = {
@@ -35,6 +36,7 @@ export type MirrorSyncPanelFileSnapshot = {
 };
 
 export type MirrorSyncIssueSnapshot = {
+    kind: 'conflict' | 'unsupported' | 'stale',
     remotePath: string,
     reason: string,
 };
@@ -67,6 +69,9 @@ export interface MirrorSyncPanelHost {
     loadMirrorSyncPanelSnapshot(): Promise<MirrorSyncPanelSnapshot | undefined>;
     openMirrorSyncTarget(target: MirrorSyncPanelTarget): Promise<void>;
     syncMirrorSyncTargets(targets: MirrorSyncPanelTarget[]): Promise<boolean>;
+    openMirrorSyncIssue(issue: MirrorSyncIssueSnapshot): Promise<void>;
+    keepLocalMirrorIssue(issue: MirrorSyncIssueSnapshot): Promise<boolean>;
+    keepRemoteMirrorIssue(issue: MirrorSyncIssueSnapshot): Promise<boolean>;
     showMirrorSyncOutput(): void;
 }
 
@@ -168,10 +173,18 @@ class MirrorSyncTargetItem extends vscode.TreeItem {
 class MirrorSyncIssueItem extends vscode.TreeItem {
     constructor(readonly snapshot: MirrorSyncIssueSnapshot) {
         super(snapshot.remotePath, vscode.TreeItemCollapsibleState.None);
-        this.contextValue = 'mirrorSyncIssue';
+        this.contextValue =
+            snapshot.kind === 'conflict' ? 'mirrorSyncIssueConflict' :
+                snapshot.kind === 'stale' ? 'mirrorSyncIssueStale' :
+                    'mirrorSyncIssueUnsupported';
         this.description = snapshot.reason;
         this.tooltip = `${snapshot.remotePath}\n${snapshot.reason}`;
         this.iconPath = new vscode.ThemeIcon('warning');
+        this.command = {
+            command: `${ROOT_NAME}.collaboration.openMirrorSyncIssue`,
+            title: vscode.l10n.t('Open Mirror Issue'),
+            arguments: [snapshot],
+        };
     }
 }
 
@@ -403,6 +416,22 @@ export class MirrorSyncPanelProvider implements vscode.TreeDataProvider<MirrorSy
 
     async openTarget(target: MirrorSyncPanelTarget) {
         await this.host.openMirrorSyncTarget(target);
+    }
+
+    async openIssue(issue: MirrorSyncIssueSnapshot) {
+        await this.host.openMirrorSyncIssue(issue);
+    }
+
+    async keepLocalIssue(issue: MirrorSyncIssueSnapshot) {
+        const updated = await this.host.keepLocalMirrorIssue(issue);
+        await this.refresh();
+        return updated;
+    }
+
+    async keepRemoteIssue(issue: MirrorSyncIssueSnapshot) {
+        const updated = await this.host.keepRemoteMirrorIssue(issue);
+        await this.refresh();
+        return updated;
     }
 
     async syncApprovedTargets() {

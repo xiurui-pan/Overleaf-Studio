@@ -924,6 +924,8 @@ async function serializeTree(provider, itemsPromise) {
             description: item.description,
             contextValue: item.contextValue,
             tooltip: typeof item.tooltip === 'string' ? item.tooltip : undefined,
+            command: item.command?.command,
+            commandTitle: item.command?.title,
             collapsibleState: item.collapsibleState,
             expanded: item.collapsibleState === vscode.TreeItemCollapsibleState.Expanded,
             children: [],
@@ -1246,6 +1248,7 @@ async function invokeAction(action, payload = {}) {
                     plan: {
                         updates: [],
                         creates: [],
+                        renames: [],
                         deletes: [],
                         alreadyCurrent: [],
                         conflicts: [],
@@ -1444,6 +1447,18 @@ async function invokeAction(action, payload = {}) {
                 activeDocument: vscode.window.activeTextEditor?.document.uri.fsPath,
             };
         }
+        case 'openMirrorSyncIssue': {
+            const provider = getMirrorSyncPanelProvider();
+            if (!provider) {
+                throw new Error('Mirror Sync panel provider is unavailable');
+            }
+            await provider.openIssue(payload.issue);
+            await sleep(250);
+            return {
+                selection: getSelectionInfo(),
+                activeDocument: vscode.window.activeTextEditor?.document.uri.fsPath,
+            };
+        }
         case 'syncApprovedMirrorChanges': {
             const provider = getMirrorSyncPanelProvider();
             if (!provider) {
@@ -1457,6 +1472,36 @@ async function invokeAction(action, payload = {}) {
                 docs: listProjectDocs(),
                 ...(await getMirrorSyncTreeSnapshot()),
                 exportRoot: await getProjectExportRootPath(),
+            };
+        }
+        case 'keepLocalMirrorIssue': {
+            const provider = getMirrorSyncPanelProvider();
+            if (!provider) {
+                throw new Error('Mirror Sync panel provider is unavailable');
+            }
+            await provider.refresh();
+            const kept = await withWarningConfirmation(() => provider.keepLocalIssue(payload.issue));
+            await sleep(500);
+            return {
+                kept,
+                ...(await getMirrorSyncTreeSnapshot()),
+                exportRoot: await getProjectExportRootPath(),
+                docs: listProjectDocs(),
+            };
+        }
+        case 'keepRemoteMirrorIssue': {
+            const provider = getMirrorSyncPanelProvider();
+            if (!provider) {
+                throw new Error('Mirror Sync panel provider is unavailable');
+            }
+            await provider.refresh();
+            const kept = await withWarningConfirmation(() => provider.keepRemoteIssue(payload.issue));
+            await sleep(500);
+            return {
+                kept,
+                ...(await getMirrorSyncTreeSnapshot()),
+                exportRoot: await getProjectExportRootPath(),
+                docs: listProjectDocs(),
             };
         }
         case 'syncProjectMirrorSelective': {

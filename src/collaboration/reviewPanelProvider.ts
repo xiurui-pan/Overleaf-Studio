@@ -13,7 +13,7 @@ import {
     VirtualFileSystem
 } from '../core/remoteFileSystemProvider';
 import { ROOT_NAME } from '../consts';
-import { findApproximateQuotedLocation } from './reviewQuotedLocation';
+import { buildQuotedContext, findApproximateQuotedLocation, QuotedContext } from './reviewQuotedLocation';
 import { LocalReplicaSCMProvider } from '../scm/localReplicaSCM';
 
 type ReviewDecorationKind = 'openComment' | 'resolvedComment';
@@ -63,6 +63,14 @@ type QuotedMatchLocation = {
     offset: number,
     length: number,
     range: vscode.Range,
+};
+
+type PersistedReviewAnchorSnapshot = {
+    offset: number,
+    length: number,
+    quotedText: string,
+    beforeContext: string,
+    afterContext: string,
 };
 
 function findApproximateQuotedMatch(
@@ -190,6 +198,7 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
     private readonly reviewView: vscode.TreeView<ReviewTreeItem>;
     private readonly openCommentDecoration: vscode.TextEditorDecorationType;
     private readonly resolvedCommentDecoration: vscode.TextEditorDecorationType;
+    private readonly anchorSnapshots = new Map<string, PersistedReviewAnchorSnapshot>();
 
     private reviewRecords: {[docId: string]: DocumentRangesSchema} = {};
     private reviewThreads: {[threadId: string]: CommentThreadSchema} = {};
@@ -197,6 +206,7 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
     private unsupportedReason?: string;
     private reloadTask?: NodeJS.Timeout;
     private pollTask?: NodeJS.Timeout;
+    private persistAnchorSnapshotsTask?: NodeJS.Timeout;
     private pollRefreshInFlight = false;
     private rootItems: ReviewTreeItem[] = [];
     private readonly parentLookup = new Map<ReviewTreeItem, ReviewTreeItem>();
@@ -220,6 +230,7 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
             showCollapseAll: true,
         });
 
+        this.hydrateAnchorSnapshots();
         this.registerSocketHandlers();
         this.pollTask = setInterval(() => {
             void this.pollForReviewChanges();
@@ -230,6 +241,7 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
     dispose() {
         this.reloadTask && clearTimeout(this.reloadTask);
         this.pollTask && clearInterval(this.pollTask);
+        this.persistAnchorSnapshotsTask && clearTimeout(this.persistAnchorSnapshotsTask);
         this.onDidChangeTreeDataEmitter.dispose();
         this.reviewView.dispose();
         this.openCommentDecoration.dispose();
@@ -263,7 +275,9 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
             onFileChanged: (update) => {
                 if (this.isCommentUpdate(update)) {
                     this.scheduleReload(250);
+                    return;
                 }
+                void this.refreshDecorations();
             },
             onConnectionAccepted: () => this.scheduleReload(100),
         });
@@ -278,6 +292,60 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
         this.reloadTask = setTimeout(() => {
             void this.initialize(true);
         }, delay);
+    }
+
+    private getAnchorSnapshotStorageKey() {
+        return `${ROOT_NAME}.reviewAnchorSnapshots.${this.vfs.serverName}.${this.vfs.projectId}`;
+    }
+
+    private getAnchorSnapshotKey(docId: string, threadId: string) {
+        return `${docId}:${threadId}`;
+    }
+
+    private hydrateAnchorSnapshots() {
+        const stored = this.context.workspaceState.get<Record<string, PersistedReviewAnchorSnapshot>>(this.getAnchorSnapshotStorageKey(), {});
+        for (const [key, value] of Object.entries(stored || {})) {
+            if (!value || typeof value.offset !== 'number' || typeof value.quotedText !== 'string') {
+                continue;
+            }
+            this.anchorSnapshots.set(key, {
+                offset: value.offset,
+                length: typeof value.length === 'number' ? value.length : value.quotedText.length,
+                quotedText: value.quotedText,
+                beforeContext: value.beforeContext || '',
+                afterContext: value.afterContext || '',
+            });
+        }
+    }
+
+    private scheduleAnchorSnapshotPersist() {
+        this.persistAnchorSnapshotsTask && clearTimeout(this.persistAnchorSnapshotsTask);
+        this.persistAnchorSnapshotsTask = setTimeout(() => {
+            this.persistAnchorSnapshotsTask = undefined;
+            const serialized = Object.fromEntries(this.anchorSnapshots.entries());
+            void this.context.workspaceState.update(this.getAnchorSnapshotStorageKey(), serialized);
+        }, 200);
+    }
+
+    private pruneAnchorSnapshots() {
+        const activeKeys = new Set<string>();
+        for (const [docId, record] of Object.entries(this.reviewRecords)) {
+            for (const comment of record.comments || []) {
+                activeKeys.add(this.getAnchorSnapshotKey(docId, comment.op.t));
+            }
+        }
+
+        let changed = false;
+        for (const key of Array.from(this.anchorSnapshots.keys())) {
+            if (!activeKeys.has(key)) {
+                this.anchorSnapshots.delete(key);
+                changed = true;
+            }
+        }
+
+        if (changed) {
+            this.scheduleAnchorSnapshotPersist();
+        }
     }
 
     private async pollForReviewChanges() {
@@ -322,6 +390,7 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
             this.unsupportedReason = vscode.l10n.t('Review data could not be loaded.');
         }
 
+        this.pruneAnchorSnapshots();
         await this.syncActiveReviewDocument(vscode.window.activeTextEditor);
         this.refreshTree();
         await this.refreshDecorations();
@@ -501,7 +570,7 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
 
         return comments.map((comment) => {
             const thread = this.reviewThreads[comment.op.t] || comment.thread;
-            const location = this.resolveCommentLocation(document, comment, documentText);
+            const location = this.resolveCommentLocation(document, comment, docId, documentText);
             if (!thread) {
                 return undefined;
             }
@@ -534,7 +603,63 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
                     return left.thread.resolved ? 1 : -1;
                 }
                 return left.start - right.start;
-            })[0]?.comment;
+             })[0]?.comment;
+    }
+
+    private updateAnchorSnapshot(
+        docId: string,
+        threadId: string,
+        documentText: string,
+        location: QuotedMatchLocation,
+    ) {
+        const currentText = documentText.slice(location.offset, location.offset + location.length);
+        const context = buildQuotedContext(documentText, location.offset, location.length);
+        const nextSnapshot: PersistedReviewAnchorSnapshot = {
+            offset: location.offset,
+            length: location.length,
+            quotedText: currentText,
+            beforeContext: context.beforeContext || '',
+            afterContext: context.afterContext || '',
+        };
+        const key = this.getAnchorSnapshotKey(docId, threadId);
+        const previous = this.anchorSnapshots.get(key);
+        if (
+            previous?.offset === nextSnapshot.offset &&
+            previous.length === nextSnapshot.length &&
+            previous.quotedText === nextSnapshot.quotedText &&
+            previous.beforeContext === nextSnapshot.beforeContext &&
+            previous.afterContext === nextSnapshot.afterContext
+        ) {
+            return;
+        }
+
+        this.anchorSnapshots.set(key, nextSnapshot);
+        this.scheduleAnchorSnapshotPersist();
+    }
+
+    private buildCommentContexts(documentText: string, preferredOffset: number, quotedText: string): QuotedContext {
+        return buildQuotedContext(documentText, preferredOffset, quotedText.length);
+    }
+
+    private getPreferredAnchorContext(docId: string, comment: DocumentReviewCommentSchema, documentText: string) {
+        const anchorKey = this.getAnchorSnapshotKey(docId, comment.op.t);
+        const snapshot = this.anchorSnapshots.get(anchorKey);
+        if (snapshot) {
+            return {
+                offset: snapshot.offset,
+                quotedText: snapshot.quotedText,
+                context: {
+                    beforeContext: snapshot.beforeContext,
+                    afterContext: snapshot.afterContext,
+                } satisfies QuotedContext,
+            };
+        }
+
+        return {
+            offset: comment.op.p,
+            quotedText: comment.op.c,
+            context: this.buildCommentContexts(documentText, comment.op.p, comment.op.c),
+        };
     }
 
     private async resolveEditorDocument(editor: vscode.TextEditor): Promise<{fileType?: FileType, fileId?: string}> {
@@ -552,9 +677,34 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
     private resolveCommentLocation(
         document: vscode.TextDocument,
         comment: DocumentReviewCommentSchema,
+        docId: string,
         documentText: string = document.getText(),
     ): QuotedMatchLocation | undefined {
-        return findApproximateQuotedMatch(document, documentText, comment.op.c, comment.op.p);
+        const preferred = this.getPreferredAnchorContext(docId, comment, documentText);
+        const preferredLocation = findApproximateQuotedLocation(
+            documentText,
+            preferred.quotedText,
+            preferred.offset,
+            preferred.context,
+        );
+        if (preferredLocation) {
+            const resolved = {
+                offset: preferredLocation.offset,
+                length: preferredLocation.length,
+                range: new vscode.Range(
+                    document.positionAt(preferredLocation.offset),
+                    document.positionAt(preferredLocation.offset + preferredLocation.length),
+                ),
+            } satisfies QuotedMatchLocation;
+            this.updateAnchorSnapshot(docId, comment.op.t, documentText, resolved);
+            return resolved;
+        }
+
+        const fallbackLocation = findApproximateQuotedMatch(document, documentText, comment.op.c, comment.op.p);
+        if (fallbackLocation) {
+            this.updateAnchorSnapshot(docId, comment.op.t, documentText, fallbackLocation);
+        }
+        return fallbackLocation;
     }
 
     private async resolveDocUri(docId: string) {
@@ -757,7 +907,7 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
 
             for (const comment of this.reviewRecords[fileId]?.comments || []) {
                 const thread = this.reviewThreads[comment.op.t] || comment.thread;
-                const location = this.resolveCommentLocation(editor.document, comment, documentText);
+                const location = this.resolveCommentLocation(editor.document, comment, fileId, documentText);
                 if (!thread) {
                     continue;
                 }
@@ -965,7 +1115,7 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
         }
 
         const document = await vscode.workspace.openTextDocument(uri);
-        const range = this.resolveCommentLocation(document, located.comment)?.range ||
+        const range = this.resolveCommentLocation(document, located.comment, located.docId)?.range ||
             offsetToRange(document, located.comment.op.p, located.comment.op.c);
         const editor = await vscode.window.showTextDocument(document, {
             selection: new vscode.Selection(range.start, range.end),

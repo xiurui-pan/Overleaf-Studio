@@ -37,10 +37,10 @@ The in-repo documentation index is available at [docs/README.md](./docs/README.m
     <img src="https://raw.githubusercontent.com/overleaf-workshop/Overleaf-Workshop/master/docs/assets/demo06-chat.gif" height=400px/>
 
 - Review Panel and Inline Comment Threads
-  > Browse review threads by file, jump between highlighted ranges and thread entries, reply/resolve/reopen threads, and keep resolved discussions grouped separately.
+  > Browse review threads by file, jump between highlighted ranges and thread entries, reply/resolve/reopen threads, and keep resolved discussions grouped separately with context-aware quoted-range re-anchoring.
 
 - Export Project and Reviewed Mirror Sync for AI-assisted Workflows
-  > Export a raw local mirror of the current Overleaf project, review proposed changes from the dedicated Mirror Sync panel or inline file CodeLens actions, then sync only the approved text changes back to Overleaf.
+  > Export a raw local mirror of the current Overleaf project, review proposed changes from the dedicated Mirror Sync panel or inline file CodeLens actions, then sync only the approved text changes back to Overleaf or let safe text/file-structure changes auto-sync.
 
 - Open Project Locally, Compile/Preview with [LaTeX-Workshop](https://github.com/James-Yu/LaTeX-Workshop)
 
@@ -48,22 +48,25 @@ The in-repo documentation index is available at [docs/README.md](./docs/README.m
 
 ### Review and Sync Workflow
 
-When you open a remote Overleaf `.tex` file, the editor toolbar exposes three project-mirror actions:
+When you open a remote Overleaf `.tex` file, the compact editor toolbar keeps the project-mirror entry points:
 
-- **Export Project**: export the raw project files to a stable local mirror folder and copy the folder path.
-- **Review + Sync All**: open a review picker with all detected mirror changes preselected, then sync only after confirmation.
+- **Copy Bridge Metadata Path**: copy the stable bridge metadata file so Codex, Claude Code CLI, or other local tools can discover the exported mirror.
+- **Mirror Sync Mode...**: switch between reviewed sync and Auto Sync.
+- **Refresh Project Mirror**: force a safe pull from Overleaf into the local mirror without re-exporting the whole project.
+
+For writeback, use the command palette, the dedicated **Mirror Sync** explorer, or inline CodeLens inside exported files:
+
+- **Review + Sync All**: open a review picker with all detected changes preselected.
 - **Review Sync**: open the same review picker with nothing preselected so you can approve chunks one by one.
 
-The command palette also exposes **Mirror Sync Mode...** so you can choose how that mirror behaves:
+The mirror can behave in two modes:
 
 - **Legacy review sync**: keep the existing reviewed workflow. Mirror changes only go back to Overleaf after you approve them in **Review + Sync All** or **Review Sync**.
-- **Auto Sync (experimental)**: automatically keeps the local mirror and Overleaf in sync for safe text edits, text-file creates, and safe text-file deletes. Deletes that would remove review-threaded documents, plus conflicts, stale files, and unsupported changes, still stay on the reviewed sync flow.
+- **Auto Sync (experimental)**: automatically keeps the local mirror and Overleaf in sync for safe text edits, text-file creates, safe rename/move/folder changes, and safe text-file deletes. Review-protected deletes, anchor-sensitive edits, conflicts, stale files, and unsupported changes stay on the reviewed sync flow.
 
 The mirror can now auto-initialize itself for **Review + Sync All**, **Review Sync**, **Refresh Project Mirror**, and **Auto Sync**, so you do not need to run **Export Project** first on a fresh session.
 
-There is also a command-palette action named **Refresh Project Mirror** if you want to force a safe pull from Overleaf into the local mirror without re-exporting the whole project.
-
-A dedicated status-bar item shows whether the mirror is in reviewed mode, auto-syncing safely, waiting for manual review, or paused by an error.
+A dedicated status-bar item shows whether the mirror is in reviewed mode, auto-syncing safely, waiting for manual review, or paused by an error, and recent activity in the explorer records what auto-sync pushed, refreshed, retried, or blocked.
 
 The Explorer now also includes a dedicated **Mirror Sync** view with:
 
@@ -71,9 +74,10 @@ The Explorer now also includes a dedicated **Mirror Sync** view with:
 - pending changes grouped by file,
 - per-file and per-chunk approval,
 - recent mirror activity and issue groups,
+- direct conflict actions such as **Open Mirror Issue**, **Keep Local Version**, and **Keep Overleaf Version**,
 - direct **Diff** / approve actions from both the tree and inline CodeLens inside exported files.
 
-While browsing sync chunks, a larger live diff preview opens beside the picker so you can inspect the exact change before you approve it. Exported mirrors also write `.overleaf-workshop-bridge.json` into the project mirror plus a shared `bridge.json` under the extension storage so external tools can discover the stable mirror path without hardcoded machine-specific links.
+While browsing sync chunks, a larger live diff preview opens beside the picker so you can inspect the exact change before you approve it. Exported mirrors also write `.overleaf-workshop-bridge.json` into the project mirror plus a shared `bridge.json` under the extension storage so external tools can discover the stable mirror path without hardcoded machine-specific links. The bridge metadata now also points to `bridge-request.json` and `bridge-response.json`, which external tools can use to request status refreshes, reviewed sync, or conflict-resolution actions. Text documents sync at character granularity, review highlights try to re-anchor from surrounding context, and binary policy is explicit: binary renames can be mirrored when matched safely, but binary create/overwrite still stays out of scope.
 For more details, see [docs/wiki.md](./docs/wiki.md#review-panel-and-comments) and [docs/wiki.md](./docs/wiki.md#ai-bridge-and-reviewed-mirror-sync).
 
 ### How to Login with Cookies

@@ -8,6 +8,7 @@ import { parseUri, VirtualFileSystem } from '../core/remoteFileSystemProvider';
 import {
     MirrorSyncActivityEntry,
     MirrorSyncIssueGroupSnapshot,
+    MirrorSyncIssueSnapshot,
     MirrorSyncPanelFileSnapshot,
     MirrorSyncPanelProvider,
     MirrorSyncPanelSnapshot,
@@ -17,6 +18,7 @@ import {
     MirrorSyncCodeLensEntry,
     MirrorSyncCodeLensProvider,
 } from './mirrorSyncCodeLensProvider';
+import { buildQuotedContext, findApproximateQuotedLocation } from './reviewQuotedLocation';
 
 type ActiveTarget = {
     editor: vscode.TextEditor,
@@ -101,6 +103,13 @@ type ProjectSyncCreate = LocalMirrorFile & {
     hash: string,
 };
 
+type ProjectSyncRename = {
+    fromRemotePath: string,
+    toRemotePath: string,
+    entityType: 'doc' | 'file',
+    hash: string,
+};
+
 type SyncQuickPickTarget =
     | {
         kind: 'update',
@@ -110,6 +119,11 @@ type SyncQuickPickTarget =
     | {
         kind: 'create',
         remotePath: string,
+    }
+    | {
+        kind: 'rename',
+        remotePath: string,
+        previousRemotePath: string,
     }
     | {
         kind: 'delete',
@@ -123,6 +137,7 @@ type SyncQuickPickItem = vscode.QuickPickItem & {
 type ProjectSyncPlan = {
     updates: ProjectSyncUpdate[],
     creates: ProjectSyncCreate[],
+    renames: ProjectSyncRename[],
     deletes: SyncManifestEntry[],
     alreadyCurrent: SyncManifestEntry[],
     conflicts: SyncIssue[],
@@ -154,6 +169,11 @@ type SyncSelectionPromptResult = {
     totalSelectableChanges: number,
 };
 
+type SyncMirrorTargetsOptions = {
+    confirm?: boolean,
+    showMessage?: boolean,
+};
+
 type SyncPreviewDocument = {
     beforeUri: vscode.Uri,
     afterUri: vscode.Uri,
@@ -174,16 +194,18 @@ type PrepareProjectSyncOptions = {
 
 type AutoSyncPushPlan = {
     autoPlan: ProjectSyncPlan,
-    blockedPlan: Pick<ProjectSyncPlan, 'creates' | 'deletes' | 'conflicts' | 'unsupported' | 'stale'>,
+    blockedPlan: Pick<ProjectSyncPlan, 'creates' | 'renames' | 'deletes' | 'conflicts' | 'unsupported' | 'stale'>,
 };
 
 type RemoteMirrorWrite = {
     remotePath: string,
     content: Uint8Array,
+    entityType: 'doc' | 'file',
 };
 
 type RemoteMirrorRefreshPlan = {
     writes: RemoteMirrorWrite[],
+    renames: ProjectSyncRename[],
     deletes: string[],
     manifest: SyncManifest,
     conflicts: SyncIssue[],
@@ -201,11 +223,55 @@ type BridgeMetadata = {
     bridgeRoot: string,
     mirrorSyncMode: MirrorSyncMode,
     mirrorSyncStatus: MirrorSyncStatusSnapshot,
+    bridgeRequestPath: string,
+    bridgeResponsePath: string,
+    binaryPolicy: {
+        renameExistingBinary: boolean,
+        createBinary: boolean,
+        overwriteBinary: boolean,
+    },
     snapshotDirectories: {
         files: string,
         selections: string,
         project: string,
     },
+};
+
+type ReviewAnchorSnapshot = {
+    remotePath: string,
+    offset: number,
+    quotedText: string,
+    beforeContext: string,
+    afterContext: string,
+};
+
+type BridgeRequest =
+    | {
+        id: string,
+        action: 'refreshStatus',
+    }
+    | {
+        id: string,
+        action: 'syncApproved',
+        targets?: MirrorSyncPanelTarget[],
+        remotePaths?: string[],
+    }
+    | {
+        id: string,
+        action: 'keepLocal',
+        remotePath: string,
+    }
+    | {
+        id: string,
+        action: 'keepRemote',
+        remotePath: string,
+    };
+
+type BridgeResponse = {
+    id: string,
+    ok: boolean,
+    message: string,
+    snapshot?: MirrorSyncPanelSnapshot,
 };
 
 type EnsureProjectMirrorOptions = {
@@ -273,6 +339,11 @@ export class CodexBridgeProvider {
     private mirrorActivitySerial = 0;
     private readonly mirrorActivity: MirrorSyncActivityEntry[] = [];
     private latestMirrorSyncPlan?: PreparedProjectSyncPlan;
+    private readonly forcedLocalPaths = new Set<string>();
+    private bridgeRequestWatcher?: fs.FSWatcher;
+    private bridgeRequestPollTask?: NodeJS.Timeout;
+    private lastProcessedBridgeRequestId?: string;
+    private bridgeRequestInFlight = false;
 
     private logAutoSyncDebug(_message: string) {}
 
@@ -303,6 +374,7 @@ export class CodexBridgeProvider {
                 }
             }),
         );
+        void this.ensureBridgeRequestWatcher();
         void this.queueMirrorSyncModeRefresh(false);
     }
 
@@ -311,6 +383,8 @@ export class CodexBridgeProvider {
         this.localAutoSyncTask && clearTimeout(this.localAutoSyncTask);
         this.remoteAutoSyncTask && clearTimeout(this.remoteAutoSyncTask);
         this.deferredLocalAutoPushTask && clearTimeout(this.deferredLocalAutoPushTask);
+        this.bridgeRequestPollTask && clearInterval(this.bridgeRequestPollTask);
+        this.bridgeRequestWatcher?.close();
         this.syncPreviewEmitter.dispose();
         this.mirrorSyncCodeLensProvider.dispose();
         this.mirrorSyncPanel.dispose();
@@ -409,6 +483,200 @@ export class CodexBridgeProvider {
         return vscode.Uri.joinPath(root, 'project-export');
     }
 
+    private async getBridgeRequestUri() {
+        const bridgeRoot = await this.getBridgeProjectRoot();
+        return vscode.Uri.joinPath(bridgeRoot, 'bridge-request.json');
+    }
+
+    private async getBridgeResponseUri() {
+        const bridgeRoot = await this.getBridgeProjectRoot();
+        return vscode.Uri.joinPath(bridgeRoot, 'bridge-response.json');
+    }
+
+    private async ensureBridgeRequestWatcher() {
+        const requestUri = await this.getBridgeRequestUri();
+        const responseUri = await this.getBridgeResponseUri();
+        await vscode.workspace.fs.writeFile(responseUri, new TextEncoder().encode('{}'));
+        if (!this.bridgeRequestWatcher) {
+            this.bridgeRequestWatcher = fs.watch(path.dirname(requestUri.fsPath), (_eventType, fileName) => {
+                if (fileName && path.basename(fileName.toString()) !== path.basename(requestUri.fsPath)) {
+                    return;
+                }
+                void this.processBridgeRequestFile();
+            });
+        }
+        if (!this.bridgeRequestPollTask) {
+            this.bridgeRequestPollTask = setInterval(() => {
+                void this.processBridgeRequestFile();
+            }, 1200);
+        }
+        await this.processBridgeRequestFile();
+    }
+
+    private async writeBridgeResponse(response: BridgeResponse) {
+        const responseUri = await this.getBridgeResponseUri();
+        await vscode.workspace.fs.writeFile(
+            responseUri,
+            new TextEncoder().encode(JSON.stringify({
+                ...response,
+                respondedAt: new Date().toISOString(),
+            }, null, 2)),
+        );
+    }
+
+    private collectTargetsForRemotePath(plan: ProjectSyncPlan, remotePath: string) {
+        const targets: MirrorSyncPanelTarget[] = [];
+        const update = plan.updates.find((item) => item.remotePath === remotePath);
+        if (update) {
+            targets.push(...this.buildTextSyncBlocks(update).map((block) => ({
+                kind: 'update' as const,
+                remotePath,
+                blockId: block.id,
+            })));
+        }
+        if (plan.creates.some((item) => item.remotePath === remotePath)) {
+            targets.push({
+                kind: 'create',
+                remotePath,
+            });
+        }
+        if (plan.renames.some((item) => item.toRemotePath === remotePath)) {
+            const rename = plan.renames.find((item) => item.toRemotePath === remotePath)!;
+            targets.push({
+                kind: 'rename',
+                remotePath: rename.toRemotePath,
+                previousRemotePath: rename.fromRemotePath,
+            });
+        }
+        if (plan.deletes.some((item) => item.remotePath === remotePath)) {
+            targets.push({
+                kind: 'delete',
+                remotePath,
+            });
+        }
+        return targets;
+    }
+
+    private async resolveBridgeSyncTargets(request: Extract<BridgeRequest, {action: 'syncApproved'}>) {
+        const prepared = await this.prepareProjectSyncPlan({interactive: false});
+        if (!prepared) {
+            return [];
+        }
+
+        if (request.targets && request.targets.length > 0) {
+            return request.targets;
+        }
+
+        const remotePaths = request.remotePaths?.length ? request.remotePaths : prepared.plan.updates
+            .map((item) => item.remotePath)
+            .concat(prepared.plan.creates.map((item) => item.remotePath))
+            .concat(prepared.plan.renames.map((item) => item.toRemotePath))
+            .concat(prepared.plan.deletes.map((item) => item.remotePath));
+        return remotePaths.flatMap((remotePath) => this.collectTargetsForRemotePath(prepared.plan, remotePath));
+    }
+
+    private async processBridgeRequestFile() {
+        if (this.bridgeRequestInFlight) {
+            return;
+        }
+
+        this.bridgeRequestInFlight = true;
+        try {
+            const requestUri = await this.getBridgeRequestUri();
+            let rawRequest: Uint8Array;
+            try {
+                rawRequest = await vscode.workspace.fs.readFile(requestUri);
+            } catch {
+                return;
+            }
+
+            const parsed = JSON.parse(this.decodeText(rawRequest)) as BridgeRequest | undefined;
+            if (!parsed?.id || parsed.id === this.lastProcessedBridgeRequestId) {
+                return;
+            }
+            this.lastProcessedBridgeRequestId = parsed.id;
+
+            let response: BridgeResponse;
+            try {
+                switch (parsed.action) {
+                    case 'refreshStatus': {
+                        await this.mirrorSyncPanel.refresh();
+                        response = {
+                            id: parsed.id,
+                            ok: true,
+                            message: vscode.l10n.t('Mirror status refreshed.'),
+                            snapshot: await this.loadMirrorSyncPanelSnapshot(),
+                        };
+                        break;
+                    }
+                    case 'syncApproved': {
+                        const targets = await this.resolveBridgeSyncTargets(parsed);
+                        if (targets.length === 0) {
+                            response = {
+                                id: parsed.id,
+                                ok: false,
+                                message: vscode.l10n.t('No reviewed mirror targets matched the bridge request.'),
+                                snapshot: await this.loadMirrorSyncPanelSnapshot(),
+                            };
+                            break;
+                        }
+
+                        const synced = await this.syncMirrorSyncTargets(targets, {
+                            confirm: false,
+                            showMessage: false,
+                        });
+                        response = {
+                            id: parsed.id,
+                            ok: synced,
+                            message: synced ? vscode.l10n.t('Requested mirror targets synced.') : vscode.l10n.t('The requested mirror targets did not change Overleaf.'),
+                            snapshot: await this.loadMirrorSyncPanelSnapshot(),
+                        };
+                        break;
+                    }
+                    case 'keepLocal': {
+                        const kept = await this.keepLocalMirrorIssue({
+                            kind: 'conflict',
+                            remotePath: parsed.remotePath,
+                            reason: vscode.l10n.t('Bridge request'),
+                        }, {confirm: false, showMessage: false});
+                        response = {
+                            id: parsed.id,
+                            ok: kept,
+                            message: kept ? vscode.l10n.t('Kept the local mirror version.') : vscode.l10n.t('The local mirror version could not be applied.'),
+                            snapshot: await this.loadMirrorSyncPanelSnapshot(),
+                        };
+                        break;
+                    }
+                    case 'keepRemote': {
+                        const kept = await this.keepRemoteMirrorIssue({
+                            kind: 'conflict',
+                            remotePath: parsed.remotePath,
+                            reason: vscode.l10n.t('Bridge request'),
+                        }, {confirm: false, showMessage: false});
+                        response = {
+                            id: parsed.id,
+                            ok: kept,
+                            message: kept ? vscode.l10n.t('Kept the Overleaf version.') : vscode.l10n.t('The Overleaf version could not be restored.'),
+                            snapshot: await this.loadMirrorSyncPanelSnapshot(),
+                        };
+                        break;
+                    }
+                }
+            } catch (error) {
+                response = {
+                    id: parsed.id,
+                    ok: false,
+                    message: error instanceof Error ? error.message : String(error),
+                    snapshot: await this.loadMirrorSyncPanelSnapshot().catch(() => undefined),
+                };
+            }
+
+            await this.writeBridgeResponse(response);
+        } finally {
+            this.bridgeRequestInFlight = false;
+        }
+    }
+
     private getBridgeManifestUri(exportRoot: vscode.Uri) {
         return vscode.Uri.joinPath(exportRoot, this.bridgeMetadataFileName);
     }
@@ -428,6 +696,13 @@ export class CodexBridgeProvider {
             bridgeRoot: bridgeRoot.fsPath,
             mirrorSyncMode: this.getMirrorSyncMode(),
             mirrorSyncStatus: status,
+            bridgeRequestPath: vscode.Uri.joinPath(bridgeRoot, 'bridge-request.json').fsPath,
+            bridgeResponsePath: vscode.Uri.joinPath(bridgeRoot, 'bridge-response.json').fsPath,
+            binaryPolicy: {
+                renameExistingBinary: true,
+                createBinary: false,
+                overwriteBinary: false,
+            },
             snapshotDirectories: {
                 files: vscode.Uri.joinPath(bridgeRoot, 'files').fsPath,
                 selections: vscode.Uri.joinPath(bridgeRoot, 'selections').fsPath,
@@ -575,8 +850,9 @@ export class CodexBridgeProvider {
         this.setMirrorStatus('review', detail);
     }
 
-    private getPendingReviewCount(plan: Pick<ProjectSyncPlan, 'creates' | 'deletes' | 'conflicts' | 'unsupported' | 'stale'>) {
+    private getPendingReviewCount(plan: Pick<ProjectSyncPlan, 'creates' | 'renames' | 'deletes' | 'conflicts' | 'unsupported' | 'stale'>) {
         return plan.creates.length +
+            plan.renames.length +
             plan.deletes.length +
             plan.conflicts.length +
             plan.unsupported.length +
@@ -594,6 +870,10 @@ export class CodexBridgeProvider {
         }
         if (this.pendingReviewCount > 0) {
             this.setMirrorStatus('review', this.mirrorStatusDetail);
+            return;
+        }
+        if (this.mirrorStatusState === 'ready') {
+            this.updateMirrorStatusBar();
             return;
         }
         this.setMirrorStatus('ready');
@@ -740,9 +1020,10 @@ export class CodexBridgeProvider {
         return issueParts.length > 0 ? issueParts.join(', ') : undefined;
     }
 
-    private getAutoSyncBlockedMessage(plan: Pick<ProjectSyncPlan, 'creates' | 'deletes' | 'conflicts' | 'unsupported' | 'stale'>) {
+    private getAutoSyncBlockedMessage(plan: Pick<ProjectSyncPlan, 'creates' | 'renames' | 'deletes' | 'conflicts' | 'unsupported' | 'stale'>) {
         const blockedParts = [
             plan.creates.length ? vscode.l10n.t('{count} new file(s)', {count: plan.creates.length}) : '',
+            plan.renames.length ? vscode.l10n.t('{count} rename/move(s)', {count: plan.renames.length}) : '',
             plan.deletes.length ? vscode.l10n.t('{count} delete(s)', {count: plan.deletes.length}) : '',
             this.getSyncManifestMessage(plan),
         ].filter(Boolean);
@@ -778,61 +1059,96 @@ export class CodexBridgeProvider {
         return deletions.filter((deletion) => protectedPaths.has(deletion.remotePath));
     }
 
-    private getAutoSyncRenameIssues(creates: ProjectSyncCreate[], deletions: SyncManifestEntry[]) {
-        const deletesByHash = new Map<string, SyncManifestEntry[]>();
-        for (const deletion of deletions) {
-            if (deletion.entityType !== 'doc' || !deletion.text) {
-                continue;
-            }
-            const bucket = deletesByHash.get(deletion.hash) || [];
-            bucket.push(deletion);
-            deletesByHash.set(deletion.hash, bucket);
+    private async getUnsafeReviewAnchorUpdates(
+        updates: ProjectSyncUpdate[],
+        reviewData?: Awaited<ReturnType<VirtualFileSystem['getAllDocumentReviews']>>,
+    ) {
+        if (!reviewData || updates.length === 0) {
+            return {
+                safeUpdates: updates,
+                issues: [] as SyncIssue[],
+            };
         }
 
-        const blockedCreates = new Set<string>();
-        const blockedDeletes = new Set<string>();
+        const safeUpdates: ProjectSyncUpdate[] = [];
         const issues: SyncIssue[] = [];
+        for (const update of updates) {
+            let docId: string | undefined;
+            try {
+                const resolved = await this.vfs._resolveUri(this.remotePathToUri(update.remotePath));
+                docId = resolved.fileType === 'doc' ? resolved.fileEntity?._id : undefined;
+            } catch {
+                docId = undefined;
+            }
 
-        for (const create of creates) {
-            const candidates = deletesByHash.get(create.hash);
-            if (!candidates || candidates.length === 0) {
+            const comments = docId ? (reviewData.ranges[docId]?.comments || []) : [];
+            if (comments.length === 0) {
+                safeUpdates.push(update);
                 continue;
             }
-            const deletion = candidates.shift()!;
-            blockedCreates.add(create.remotePath);
-            blockedDeletes.add(deletion.remotePath);
-            issues.push({
-                remotePath: create.remotePath,
-                reason: vscode.l10n.t('Rename or move from {from} to {to} still requires Review Sync.', {
-                    from: deletion.remotePath,
-                    to: create.remotePath,
-                }),
+
+            const baseText = this.decodeText(update.baseContent);
+            const localText = this.decodeText(update.content);
+            const unsafeAnchor = comments.find((comment) => {
+                const initialContext = buildQuotedContext(baseText, comment.op.p, comment.op.c.length);
+                const baseLocation = findApproximateQuotedLocation(baseText, comment.op.c, comment.op.p, initialContext);
+                if (!baseLocation) {
+                    return false;
+                }
+
+                const anchor: ReviewAnchorSnapshot = {
+                    remotePath: update.remotePath,
+                    offset: baseLocation.offset,
+                    quotedText: baseText.slice(baseLocation.offset, baseLocation.offset + baseLocation.length),
+                    beforeContext: buildQuotedContext(baseText, baseLocation.offset, baseLocation.length).beforeContext || '',
+                    afterContext: buildQuotedContext(baseText, baseLocation.offset, baseLocation.length).afterContext || '',
+                };
+                const rebased = findApproximateQuotedLocation(
+                    localText,
+                    anchor.quotedText,
+                    anchor.offset,
+                    {
+                        beforeContext: anchor.beforeContext,
+                        afterContext: anchor.afterContext,
+                    },
+                );
+                return !rebased;
             });
+
+            if (unsafeAnchor) {
+                issues.push({
+                    remotePath: update.remotePath,
+                    reason: vscode.l10n.t('A review highlight near "{preview}" may drift after this auto sync edit.', {
+                        preview: unsafeAnchor.op.c.replace(/\s+/g, ' ').trim().slice(0, 36) || this.remotePathToRelativePath(update.remotePath),
+                    }),
+                });
+                continue;
+            }
+
+            safeUpdates.push(update);
         }
 
-        return {blockedCreates, blockedDeletes, issues};
+        return {safeUpdates, issues};
     }
 
     private async buildAutoSyncPushPlan(plan: ProjectSyncPlan): Promise<AutoSyncPushPlan> {
+        const reviewData = await this.vfs.getAllDocumentReviews().catch(() => undefined);
         const reviewProtectedDeletes = await this.getReviewProtectedDeletes(plan.deletes);
-        const renameIssues = this.getAutoSyncRenameIssues(plan.creates, plan.deletes);
+        const {safeUpdates, issues: anchorIssues} = await this.getUnsafeReviewAnchorUpdates(plan.updates, reviewData);
         const blockedDeletePaths = new Set(reviewProtectedDeletes.map((deletion) => deletion.remotePath));
-        renameIssues.blockedDeletes.forEach((remotePath) => blockedDeletePaths.add(remotePath));
 
         return {
             autoPlan: {
                 ...plan,
-                creates: plan.creates.filter((create) => !renameIssues.blockedCreates.has(create.remotePath)),
+                updates: safeUpdates,
                 deletes: plan.deletes.filter((deletion) => !blockedDeletePaths.has(deletion.remotePath)),
             },
             blockedPlan: {
                 creates: [],
+                renames: [],
                 deletes: reviewProtectedDeletes,
                 conflicts: plan.conflicts,
-                unsupported: [
-                    ...plan.unsupported,
-                    ...renameIssues.issues,
-                ],
+                unsupported: [...plan.unsupported, ...anchorIssues],
                 stale: plan.stale,
             },
         };
@@ -1164,6 +1480,36 @@ export class CodexBridgeProvider {
             message.includes('Unavailable');
     }
 
+    private isTransientMirrorWriteError(error: unknown) {
+        const message = this.getErrorDetails(error);
+        return this.isTransientMirrorReadError(error) ||
+            message.includes('Timeout') ||
+            message.includes('Version') ||
+            message.includes('stale');
+    }
+
+    private async retryMirrorOperation<T>(context: string, callback: () => Promise<T>) {
+        let recovered = false;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+            try {
+                const result = await callback();
+                if (recovered) {
+                    this.recordMirrorActivity('info', vscode.l10n.t('Recovered after a transient sync error while {context}.', {context}));
+                }
+                return result;
+            } catch (error) {
+                if (!this.isTransientMirrorWriteError(error) || attempt >= 2) {
+                    throw error;
+                }
+                recovered = true;
+                await new Promise((resolve) => setTimeout(resolve, 250 + (attempt * 200)));
+                await this.vfs.init().catch(() => undefined);
+            }
+        }
+
+        throw new Error(vscode.l10n.t('Failed while {context}.', {context}));
+    }
+
     private async readRemoteFile(remotePath: string) {
         const uri = this.remotePathToUri(remotePath);
         for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -1348,6 +1694,39 @@ export class CodexBridgeProvider {
         }
 
         return files.sort((left, right) => left.remotePath.localeCompare(right.remotePath));
+    }
+
+    private async listLocalMirrorDirectories(exportRoot: vscode.Uri) {
+        const directories = new Set<string>();
+        const queue: vscode.Uri[] = [exportRoot];
+
+        while (queue.length > 0) {
+            const nextUri = queue.shift()!;
+            const entries = await vscode.workspace.fs.readDirectory(nextUri);
+            for (const [name, fileType] of entries) {
+                if (fileType !== vscode.FileType.Directory) {
+                    continue;
+                }
+
+                const childUri = vscode.Uri.joinPath(nextUri, name);
+                queue.push(childUri);
+                const relativePath = path.relative(exportRoot.fsPath, childUri.fsPath);
+                if (!relativePath || relativePath.startsWith('..') || path.isAbsolute(relativePath)) {
+                    continue;
+                }
+                directories.add(this.relativePathToRemotePath(relativePath));
+            }
+        }
+
+        return Array.from(directories).sort((left, right) => left.localeCompare(right));
+    }
+
+    private async listRemoteProjectDirectories() {
+        await this.vfs.init();
+        return this.vfs.walk((entity) => entity._type === 'folder')
+            .map((entry) => entry.path.replace(/\/$/, '') || '/')
+            .filter((remotePath) => remotePath !== '/' && !remotePath.startsWith(`/${OUTPUT_FOLDER_NAME}`))
+            .sort((left, right) => left.localeCompare(right));
     }
 
     private buildFileSnapshot(target: ActiveTarget) {
@@ -1544,6 +1923,15 @@ export class CodexBridgeProvider {
         }
         await vscode.workspace.fs.createDirectory(exportRoot);
 
+        const remoteDirectories = await this.listRemoteProjectDirectories();
+        for (const remoteDirectory of remoteDirectories) {
+            const segments = remoteDirectory.split('/').filter(Boolean);
+            if (segments.length === 0) {
+                continue;
+            }
+            await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(exportRoot, ...segments));
+        }
+
         const fileEntries = await this.readProjectFiles();
         for (const entry of fileEntries) {
             const remoteSegments = entry.remotePath.split('/').filter(Boolean);
@@ -1588,12 +1976,20 @@ export class CodexBridgeProvider {
         const uri = this.remotePathToUri(remotePath);
         await this.ensureRemoteDirectory(remotePath);
         this.logAutoSyncDebug(`createTextDocument ensured directory ${remotePath}`);
-        await this.vfs.writeFile(uri, new Uint8Array(), true, false);
+        await this.retryMirrorOperation(vscode.l10n.t('creating {fileName}', {
+            fileName: this.remotePathToRelativePath(remotePath),
+        }), async () => {
+            await this.vfs.writeFile(uri, new Uint8Array(), true, false);
+        });
         this.logAutoSyncDebug(`createTextDocument created empty doc ${remotePath}`);
         if (normalizedContent.length > 0) {
             await this.readRemoteFile(remotePath);
             this.logAutoSyncDebug(`createTextDocument reloaded doc ${remotePath}`);
-            await this.vfs.writeFile(uri, normalizedContent, false, true);
+            await this.retryMirrorOperation(vscode.l10n.t('writing {fileName}', {
+                fileName: this.remotePathToRelativePath(remotePath),
+            }), async () => {
+                await this.vfs.writeFile(uri, normalizedContent, false, true);
+            });
             this.logAutoSyncDebug(`createTextDocument wrote content ${remotePath}`);
         }
     }
@@ -1612,6 +2008,187 @@ export class CodexBridgeProvider {
         await vscode.workspace.fs.delete(vscode.Uri.joinPath(exportRoot, ...remoteSegments), {recursive: false, useTrash: false});
     }
 
+    private async ensureLocalDirectory(exportRoot: vscode.Uri, remotePath: string) {
+        const segments = remotePath.split('/').filter(Boolean).slice(0, -1);
+        if (segments.length === 0) {
+            return;
+        }
+        await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(exportRoot, ...segments));
+    }
+
+    private async deleteEmptyLocalParentDirectories(exportRoot: vscode.Uri, remotePath: string) {
+        const segments = remotePath.split('/').filter(Boolean).slice(0, -1);
+        while (segments.length > 0) {
+            const directoryUri = vscode.Uri.joinPath(exportRoot, ...segments);
+            let entries: [string, vscode.FileType][];
+            try {
+                entries = await vscode.workspace.fs.readDirectory(directoryUri);
+            } catch {
+                break;
+            }
+            if (entries.length > 0) {
+                break;
+            }
+            try {
+                await vscode.workspace.fs.delete(directoryUri, {recursive: false, useTrash: false});
+            } catch {
+                // Ignore races when the directory was already pruned.
+            }
+            segments.pop();
+        }
+    }
+
+    private async deleteEmptyRemoteParentDirectories(remotePath: string) {
+        const segments = remotePath.split('/').filter(Boolean).slice(0, -1);
+        while (segments.length > 0) {
+            const currentPath = `/${segments.join('/')}`;
+            const uri = this.remotePathToUri(currentPath);
+            let entries: [string, vscode.FileType][];
+            try {
+                entries = await vscode.workspace.fs.readDirectory(uri);
+            } catch {
+                break;
+            }
+            if (entries.length > 0) {
+                break;
+            }
+            await this.retryMirrorOperation(vscode.l10n.t('removing remote folder {folderName}', {
+                folderName: this.remotePathToRelativePath(currentPath),
+            }), async () => {
+                await vscode.workspace.fs.delete(uri, {recursive: false, useTrash: false});
+            }).catch(() => undefined);
+            segments.pop();
+        }
+    }
+
+    private async syncRemoteDirectoryStructure(exportRoot: vscode.Uri) {
+        const localDirectories = new Set(await this.listLocalMirrorDirectories(exportRoot));
+        const remoteDirectories = new Set(await this.listRemoteProjectDirectories());
+        const missingRemoteDirectories = Array.from(localDirectories)
+            .filter((remotePath) => !remoteDirectories.has(remotePath))
+            .sort((left, right) => left.split('/').length - right.split('/').length);
+        for (const remotePath of missingRemoteDirectories) {
+            await this.retryMirrorOperation(vscode.l10n.t('creating remote folder {folderName}', {
+                folderName: this.remotePathToRelativePath(remotePath),
+            }), async () => {
+                await vscode.workspace.fs.createDirectory(this.remotePathToUri(remotePath));
+            });
+            this.recordMirrorActivity('info', vscode.l10n.t('Synced folder: {folderName}', {
+                folderName: this.remotePathToRelativePath(remotePath),
+            }));
+        }
+
+        const extraRemoteDirectories = Array.from(remoteDirectories)
+            .filter((remotePath) => !localDirectories.has(remotePath))
+            .sort((left, right) => right.split('/').length - left.split('/').length);
+        for (const remotePath of extraRemoteDirectories) {
+            const uri = this.remotePathToUri(remotePath);
+            let entries: [string, vscode.FileType][];
+            try {
+                entries = await vscode.workspace.fs.readDirectory(uri);
+            } catch {
+                continue;
+            }
+            if (entries.length > 0) {
+                continue;
+            }
+            await this.retryMirrorOperation(vscode.l10n.t('removing remote folder {folderName}', {
+                folderName: this.remotePathToRelativePath(remotePath),
+            }), async () => {
+                await vscode.workspace.fs.delete(uri, {recursive: false, useTrash: false});
+            }).catch(() => undefined);
+        }
+    }
+
+    private async syncLocalDirectoryStructure(exportRoot: vscode.Uri) {
+        const localDirectories = new Set(await this.listLocalMirrorDirectories(exportRoot));
+        const remoteDirectories = new Set(await this.listRemoteProjectDirectories());
+        const missingLocalDirectories = Array.from(remoteDirectories)
+            .filter((remotePath) => !localDirectories.has(remotePath))
+            .sort((left, right) => left.split('/').length - right.split('/').length);
+        for (const remotePath of missingLocalDirectories) {
+            const segments = remotePath.split('/').filter(Boolean);
+            await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(exportRoot, ...segments));
+        }
+
+        const extraLocalDirectories = Array.from(localDirectories)
+            .filter((remotePath) => !remoteDirectories.has(remotePath))
+            .sort((left, right) => right.split('/').length - left.split('/').length);
+        for (const remotePath of extraLocalDirectories) {
+            const segments = remotePath.split('/').filter(Boolean);
+            const directoryUri = vscode.Uri.joinPath(exportRoot, ...segments);
+            let entries: [string, vscode.FileType][];
+            try {
+                entries = await vscode.workspace.fs.readDirectory(directoryUri);
+            } catch {
+                continue;
+            }
+            if (entries.length > 0) {
+                continue;
+            }
+            try {
+                await vscode.workspace.fs.delete(directoryUri, {recursive: false, useTrash: false});
+            } catch {
+                // Ignore races when the directory was already pruned.
+            }
+        }
+    }
+
+    private detectRemoteMirrorRenames(
+        writes: RemoteMirrorWrite[],
+        deletedEntries: SyncManifestEntry[],
+        localByPath: Map<string, LocalMirrorFile>,
+    ) {
+        const writesByHash = new Map<string, RemoteMirrorWrite[]>();
+        for (const write of writes) {
+            const hash = this.hashContent(write.content, write.entityType);
+            const bucket = writesByHash.get(hash) || [];
+            bucket.push(write);
+            writesByHash.set(hash, bucket);
+        }
+
+        const matchedWritePaths = new Set<string>();
+        const matchedDeletePaths = new Set<string>();
+        const renames: ProjectSyncRename[] = [];
+
+        for (const deletion of deletedEntries) {
+            if (!localByPath.has(deletion.remotePath)) {
+                continue;
+            }
+
+            const candidates = writesByHash.get(deletion.hash);
+            if (!candidates?.length) {
+                continue;
+            }
+
+            const candidateIndex = candidates.findIndex((candidate) => (
+                !matchedWritePaths.has(candidate.remotePath) &&
+                candidate.remotePath !== deletion.remotePath &&
+                candidate.entityType === deletion.entityType &&
+                !localByPath.has(candidate.remotePath)
+            ));
+            if (candidateIndex < 0) {
+                continue;
+            }
+
+            const [candidate] = candidates.splice(candidateIndex, 1);
+            matchedWritePaths.add(candidate.remotePath);
+            matchedDeletePaths.add(deletion.remotePath);
+            renames.push({
+                fromRemotePath: deletion.remotePath,
+                toRemotePath: candidate.remotePath,
+                entityType: deletion.entityType,
+                hash: deletion.hash,
+            });
+        }
+
+        return {
+            renames: renames.sort((left, right) => left.toRemotePath.localeCompare(right.toRemotePath)),
+            writes: writes.filter((write) => !matchedWritePaths.has(write.remotePath)),
+            deletedEntries: deletedEntries.filter((entry) => !matchedDeletePaths.has(entry.remotePath)),
+        };
+    }
+
     private async buildRemoteMirrorRefreshPlan(
         exportRoot: vscode.Uri,
         manifest: SyncManifest,
@@ -1623,7 +2200,7 @@ export class CodexBridgeProvider {
         const localByPath = new Map(localFiles.map((entry) => [entry.remotePath, entry]));
         const nextManifestEntries = new Map(manifest.files.map((entry) => [entry.remotePath, entry]));
         const writes: RemoteMirrorWrite[] = [];
-        const deletes: string[] = [];
+        const deletedEntries: SyncManifestEntry[] = [];
         const conflicts: SyncIssue[] = [];
 
         for (const remoteFile of remoteFiles) {
@@ -1641,6 +2218,7 @@ export class CodexBridgeProvider {
                     writes.push({
                         remotePath: remoteFile.remotePath,
                         content: remoteFile.content,
+                        entityType: remoteFile.entityType,
                     });
                     nextManifestEntries.set(remoteFile.remotePath, remoteEntry);
                     continue;
@@ -1665,6 +2243,7 @@ export class CodexBridgeProvider {
                         writes.push({
                             remotePath: remoteFile.remotePath,
                             content: remoteFile.content,
+                            entityType: remoteFile.entityType,
                         });
                     } else {
                         const localHash = this.hashContent(localFile.content, manifestEntry.entityType);
@@ -1672,6 +2251,7 @@ export class CodexBridgeProvider {
                             writes.push({
                                 remotePath: remoteFile.remotePath,
                                 content: remoteFile.content,
+                                entityType: remoteFile.entityType,
                             });
                         }
                     }
@@ -1697,6 +2277,7 @@ export class CodexBridgeProvider {
                 writes.push({
                     remotePath: remoteFile.remotePath,
                     content: remoteFile.content,
+                    entityType: remoteFile.entityType,
                 });
                 nextManifestEntries.set(remoteFile.remotePath, remoteEntry);
                 continue;
@@ -1721,7 +2302,7 @@ export class CodexBridgeProvider {
 
             const localHash = this.hashContent(localFile.content, manifestEntry.entityType);
             if (localHash === manifestEntry.hash || reconcileLocalOnlyChanges) {
-                deletes.push(manifestEntry.remotePath);
+                deletedEntries.push(manifestEntry);
                 nextManifestEntries.delete(manifestEntry.remotePath);
                 continue;
             }
@@ -1732,9 +2313,12 @@ export class CodexBridgeProvider {
             });
         }
 
+        const renamed = this.detectRemoteMirrorRenames(writes, deletedEntries, localByPath);
+
         return {
-            writes,
-            deletes,
+            writes: renamed.writes,
+            renames: renamed.renames,
+            deletes: renamed.deletedEntries.map((entry) => entry.remotePath),
             conflicts,
             manifest: {
                 ...manifest,
@@ -1748,12 +2332,35 @@ export class CodexBridgeProvider {
 
     private async applyRemoteMirrorRefreshPlan(exportRoot: vscode.Uri, plan: RemoteMirrorRefreshPlan) {
         this.muteLocalMirrorEvents();
+        for (const rename of plan.renames) {
+            await this.ensureLocalDirectory(exportRoot, rename.toRemotePath);
+            const fromSegments = rename.fromRemotePath.split('/').filter(Boolean);
+            const toSegments = rename.toRemotePath.split('/').filter(Boolean);
+            await vscode.workspace.fs.rename(
+                vscode.Uri.joinPath(exportRoot, ...fromSegments),
+                vscode.Uri.joinPath(exportRoot, ...toSegments),
+                {overwrite: false},
+            );
+            await this.deleteEmptyLocalParentDirectories(exportRoot, rename.fromRemotePath);
+            this.recordMirrorActivity('info', vscode.l10n.t('Refreshed rename/move from Overleaf: {from} -> {to}', {
+                from: this.remotePathToRelativePath(rename.fromRemotePath),
+                to: this.remotePathToRelativePath(rename.toRemotePath),
+            }));
+        }
         for (const write of plan.writes) {
             await this.writeMirrorFile(exportRoot, write.remotePath, write.content);
+            this.recordMirrorActivity('info', vscode.l10n.t('Refreshed file from Overleaf: {fileName}', {
+                fileName: this.remotePathToRelativePath(write.remotePath),
+            }));
         }
         for (const remotePath of plan.deletes) {
             await this.deleteMirrorFile(exportRoot, remotePath);
+            await this.deleteEmptyLocalParentDirectories(exportRoot, remotePath);
+            this.recordMirrorActivity('warn', vscode.l10n.t('Removed local mirror file after Overleaf delete: {fileName}', {
+                fileName: this.remotePathToRelativePath(remotePath),
+            }));
         }
+        await this.syncLocalDirectoryStructure(exportRoot);
         await vscode.workspace.fs.writeFile(
             this.getSyncManifestUri(exportRoot),
             new TextEncoder().encode(JSON.stringify(plan.manifest, null, 2)),
@@ -1772,8 +2379,8 @@ export class CodexBridgeProvider {
         }
 
         const remotePlan = await this.buildRemoteMirrorRefreshPlan(prepared.exportRoot, prepared.manifest);
-        this.logAutoSyncDebug(`pullMirrorFromOverleaf plan writes=${remotePlan.writes.length} deletes=${remotePlan.deletes.length} conflicts=${remotePlan.conflicts.length}`);
-        if (remotePlan.writes.length === 0 && remotePlan.deletes.length === 0) {
+        this.logAutoSyncDebug(`pullMirrorFromOverleaf plan writes=${remotePlan.writes.length} renames=${remotePlan.renames.length} deletes=${remotePlan.deletes.length} conflicts=${remotePlan.conflicts.length}`);
+        if (remotePlan.writes.length === 0 && remotePlan.renames.length === 0 && remotePlan.deletes.length === 0) {
             if (remotePlan.conflicts.length > 0) {
                 const warning = vscode.l10n.t(
                     'Auto Sync could not apply some Overleaf changes to the local mirror: {issues}',
@@ -1794,7 +2401,9 @@ export class CodexBridgeProvider {
             this.showAutoSyncReviewReminder(warning, remotePlan.conflicts.length);
         } else {
             this.rememberAutoSyncWarning(undefined);
-            this.setMirrorReadyStatus(vscode.l10n.t('Auto Sync is ready.'));
+            this.setMirrorReadyStatus(vscode.l10n.t('Auto Sync refreshed {count} mirror change(s) from Overleaf.', {
+                count: remotePlan.writes.length + remotePlan.renames.length + remotePlan.deletes.length,
+            }));
         }
     }
 
@@ -1818,7 +2427,7 @@ export class CodexBridgeProvider {
             title: vscode.l10n.t('Refreshing project mirror from Overleaf...'),
         }, async () => this.buildRemoteMirrorRefreshPlan(exportRoot, manifest, true));
 
-        if (remotePlan.writes.length === 0 && remotePlan.deletes.length === 0) {
+        if (remotePlan.writes.length === 0 && remotePlan.renames.length === 0 && remotePlan.deletes.length === 0) {
             if (remotePlan.conflicts.length > 0) {
                 vscode.window.showWarningMessage(
                     vscode.l10n.t(
@@ -1848,7 +2457,7 @@ export class CodexBridgeProvider {
         }
 
         await this.applyRemoteMirrorRefreshPlan(exportRoot, remotePlan);
-        const refreshedItems = remotePlan.writes.length + remotePlan.deletes.length;
+        const refreshedItems = remotePlan.writes.length + remotePlan.renames.length + remotePlan.deletes.length;
         if (remotePlan.conflicts.length > 0) {
             vscode.window.showWarningMessage(
                 vscode.l10n.t(
@@ -2051,6 +2660,14 @@ export class CodexBridgeProvider {
         ].join('\n');
     }
 
+    private buildRenamePreview(fromRemotePath: string, toRemotePath: string) {
+        return [
+            '@@ rename/move @@',
+            `- ${fromRemotePath}`,
+            `+ ${toRemotePath}`,
+        ].join('\n');
+    }
+
     private buildQuickPickPreviewSummary(text: string, prefix: string, emptyLabel: string) {
         const preview = this.previewLines(text, 2, false);
         if (preview.lines.length === 0) {
@@ -2139,6 +2756,32 @@ export class CodexBridgeProvider {
                     target: {
                         kind: 'create',
                         remotePath: create.remotePath,
+                    },
+                });
+            }
+        }
+
+        if (plan.renames.length > 0) {
+            items.push({
+                label: vscode.l10n.t('Renames and moves'),
+                kind: vscode.QuickPickItemKind.Separator,
+            });
+            for (const rename of plan.renames) {
+                items.push({
+                    label: vscode.l10n.t('Move {fileName}', {
+                        fileName: this.remotePathToRelativePath(rename.toRemotePath),
+                    }),
+                    description: `${rename.fromRemotePath} -> ${rename.toRemotePath}`,
+                    detail: [
+                        this.buildRenamePreview(rename.fromRemotePath, rename.toRemotePath),
+                        vscode.l10n.t('Live preview opens beside the picker.'),
+                    ].join('\n'),
+                    picked: pickAllByDefault,
+                    alwaysShow: true,
+                    target: {
+                        kind: 'rename',
+                        remotePath: rename.toRemotePath,
+                        previousRemotePath: rename.fromRemotePath,
                     },
                 });
             }
@@ -2243,6 +2886,22 @@ export class CodexBridgeProvider {
                 afterContent: this.decodeText(create.content),
                 title: this.buildSyncPreviewTitle(vscode.l10n.t('Create file'), create.remotePath),
                 key: `create:${create.remotePath}`,
+            } satisfies SyncPreviewDocument;
+        }
+
+        if (target.kind === 'rename') {
+            const rename = plan.renames.find((item) => item.toRemotePath === target.remotePath && item.fromRemotePath === target.previousRemotePath);
+            if (!rename) {
+                return undefined;
+            }
+
+            return {
+                beforeUri: this.getSyncPreviewUri('before', rename.fromRemotePath),
+                afterUri: this.getSyncPreviewUri('after', rename.toRemotePath),
+                beforeContent: `${vscode.l10n.t('Move this Overleaf path:')}\n${rename.fromRemotePath}\n`,
+                afterContent: `${vscode.l10n.t('To this mirror path:')}\n${rename.toRemotePath}\n`,
+                title: this.buildSyncPreviewTitle(vscode.l10n.t('Rename or move'), rename.toRemotePath),
+                key: `rename:${rename.fromRemotePath}:${rename.toRemotePath}`,
             } satisfies SyncPreviewDocument;
         }
 
@@ -2353,6 +3012,25 @@ export class CodexBridgeProvider {
             });
         }
 
+        for (const rename of plan.renames) {
+            files.push({
+                remotePath: rename.toRemotePath,
+                label: this.remotePathToRelativePath(rename.toRemotePath),
+                targets: [{
+                    target: {
+                        kind: 'rename',
+                        remotePath: rename.toRemotePath,
+                        previousRemotePath: rename.fromRemotePath,
+                    },
+                    label: vscode.l10n.t('Move from {fileName}', {
+                        fileName: this.remotePathToRelativePath(rename.fromRemotePath),
+                    }),
+                    description: this.remotePathToRelativePath(rename.toRemotePath),
+                    preview: this.buildRenamePreview(rename.fromRemotePath, rename.toRemotePath),
+                }],
+            });
+        }
+
         for (const deletion of plan.deletes) {
             files.push({
                 remotePath: deletion.remotePath,
@@ -2393,17 +3071,26 @@ export class CodexBridgeProvider {
             {
                 id: 'conflicts',
                 label: vscode.l10n.t('Conflicts'),
-                items: prepared.plan.conflicts,
+                items: prepared.plan.conflicts.map((item) => ({
+                    kind: 'conflict' as const,
+                    ...item,
+                })),
             },
             {
                 id: 'unsupported',
                 label: vscode.l10n.t('Unsupported'),
-                items: prepared.plan.unsupported,
+                items: prepared.plan.unsupported.map((item) => ({
+                    kind: 'unsupported' as const,
+                    ...item,
+                })),
             },
             {
                 id: 'stale',
                 label: vscode.l10n.t('Stale Mirror'),
-                items: prepared.plan.stale,
+                items: prepared.plan.stale.map((item) => ({
+                    kind: 'stale' as const,
+                    ...item,
+                })),
             },
         ];
 
@@ -2412,7 +3099,7 @@ export class CodexBridgeProvider {
             summary: this.buildSyncSummary(prepared.plan),
             exportRoot: prepared.exportRoot.fsPath,
             bridgeManifestPath: this.getBridgeManifestUri(prepared.exportRoot).fsPath,
-            totalChanges: prepared.plan.updates.length + prepared.plan.creates.length + prepared.plan.deletes.length,
+            totalChanges: prepared.plan.updates.length + prepared.plan.creates.length + prepared.plan.renames.length + prepared.plan.deletes.length,
             files: this.buildMirrorSyncPanelFiles(prepared.plan),
             issueGroups,
             activity: this.getMirrorSyncActivitySnapshot(),
@@ -2486,6 +3173,18 @@ export class CodexBridgeProvider {
             });
         }
 
+        const rename = prepared.plan.renames.find((item) => item.toRemotePath === remotePath);
+        if (rename) {
+            entries.push({
+                target: {
+                    kind: 'rename',
+                    remotePath: rename.toRemotePath,
+                    previousRemotePath: rename.fromRemotePath,
+                },
+                range: new vscode.Range(0, 0, 0, 0),
+            });
+        }
+
         return entries.length > 0 ? entries : undefined;
     }
 
@@ -2499,7 +3198,7 @@ export class CodexBridgeProvider {
         const document = await vscode.workspace.openTextDocument(localUri);
         const editor = await vscode.window.showTextDocument(document, {preview: false});
 
-        if (target.kind === 'create') {
+        if (target.kind === 'create' || target.kind === 'rename') {
             const start = new vscode.Position(0, 0);
             editor.selection = new vscode.Selection(start, start);
             editor.revealRange(new vscode.Range(start, start), vscode.TextEditorRevealType.InCenter);
@@ -2528,9 +3227,74 @@ export class CodexBridgeProvider {
         await this.showSyncPreviewDocument(prepared.plan, target as SyncQuickPickTarget);
     }
 
+    private async showMirrorIssuePreview(prepared: PreparedProjectSyncPlan, issue: MirrorSyncIssueSnapshot) {
+        const relativePath = this.remotePathToRelativePath(issue.remotePath);
+        const localUri = vscode.Uri.joinPath(prepared.exportRoot, ...relativePath.split(path.sep).filter(Boolean));
+        let localContent: Uint8Array | undefined;
+        let remoteContent: Uint8Array | undefined;
+
+        try {
+            localContent = await vscode.workspace.fs.readFile(localUri);
+        } catch {
+            localContent = undefined;
+        }
+        try {
+            remoteContent = await this.readRemoteFile(issue.remotePath);
+        } catch {
+            remoteContent = undefined;
+        }
+
+        if (localContent) {
+            const document = await vscode.workspace.openTextDocument(localUri);
+            await vscode.window.showTextDocument(document, {preview: false});
+        }
+
+        const beforeUri = this.getSyncPreviewUri('before', issue.remotePath);
+        const afterUri = this.getSyncPreviewUri('after', issue.remotePath);
+        const remoteIsText = remoteContent ? this.isLikelyText(issue.remotePath, remoteContent) : false;
+        const localIsText = localContent ? this.isLikelyText(issue.remotePath, localContent) : false;
+        const beforeContent = remoteContent ?
+            (remoteIsText ? this.decodeText(remoteContent) : vscode.l10n.t('Binary content in Overleaf:\n{fileName}\n', {
+                fileName: issue.remotePath,
+            })) :
+            vscode.l10n.t('Missing in Overleaf:\n{fileName}\n', {
+                fileName: issue.remotePath,
+            });
+        const afterContent = localContent ?
+            (localIsText ? this.decodeText(localContent) : vscode.l10n.t('Binary content in the local mirror:\n{fileName}\n', {
+                fileName: issue.remotePath,
+            })) :
+            vscode.l10n.t('Missing in the local mirror:\n{fileName}\n', {
+                fileName: issue.remotePath,
+            });
+        this.updateSyncPreviewDocument(beforeUri, beforeContent);
+        this.updateSyncPreviewDocument(afterUri, afterContent);
+        await vscode.commands.executeCommand(
+            'vscode.diff',
+            beforeUri,
+            afterUri,
+            this.buildSyncPreviewTitle(vscode.l10n.t('Mirror issue'), issue.remotePath),
+            {
+                preview: true,
+                preserveFocus: false,
+                viewColumn: vscode.ViewColumn.Beside,
+            },
+        );
+    }
+
+    async openMirrorSyncIssue(issue: MirrorSyncIssueSnapshot) {
+        const prepared = this.latestMirrorSyncPlan || await this.prepareProjectSyncPlan({interactive: false});
+        if (!prepared) {
+            return;
+        }
+        this.latestMirrorSyncPlan = prepared;
+        await this.showMirrorIssuePreview(prepared, issue);
+    }
+
     private buildSelectedProjectSyncPlan(plan: ProjectSyncPlan, selectedTargets: SyncQuickPickTarget[]) {
         const selectedUpdateBlocks = new Map<string, Set<string>>();
         const selectedCreates = new Set<string>();
+        const selectedRenames = new Set<string>();
         const selectedDeletes = new Set<string>();
 
         for (const target of selectedTargets) {
@@ -2544,12 +3308,17 @@ export class CodexBridgeProvider {
                 selectedCreates.add(target.remotePath);
                 continue;
             }
+            if (target.kind === 'rename') {
+                selectedRenames.add(`${target.previousRemotePath}=>${target.remotePath}`);
+                continue;
+            }
             selectedDeletes.add(target.remotePath);
         }
 
         const selectedPlan: ProjectSyncPlan = {
             updates: [],
             creates: plan.creates.filter((create) => selectedCreates.has(create.remotePath)),
+            renames: plan.renames.filter((rename) => selectedRenames.has(`${rename.fromRemotePath}=>${rename.toRemotePath}`)),
             deletes: plan.deletes.filter((deletion) => selectedDeletes.has(deletion.remotePath)),
             alreadyCurrent: plan.alreadyCurrent,
             conflicts: plan.conflicts,
@@ -2620,7 +3389,7 @@ export class CodexBridgeProvider {
             }, async () => this.buildProjectSyncPlan(exportRoot, currentManifest)) :
             await this.buildProjectSyncPlan(exportRoot, currentManifest);
 
-        this.logAutoSyncDebug(`prepareProjectSyncPlan done (updates=${plan.updates.length}, creates=${plan.creates.length}, deletes=${plan.deletes.length}, stale=${plan.stale.length}, conflicts=${plan.conflicts.length})`);
+        this.logAutoSyncDebug(`prepareProjectSyncPlan done (updates=${plan.updates.length}, creates=${plan.creates.length}, renames=${plan.renames.length}, deletes=${plan.deletes.length}, stale=${plan.stale.length}, conflicts=${plan.conflicts.length})`);
         return {exportRoot, manifest: currentManifest, plan} satisfies PreparedProjectSyncPlan;
     }
 
@@ -2636,7 +3405,7 @@ export class CodexBridgeProvider {
 
         const {exportRoot, manifest, plan} = prepared;
         const {autoPlan, blockedPlan} = await this.buildAutoSyncPushPlan(plan);
-        const actionableCount = autoPlan.updates.length + autoPlan.creates.length + autoPlan.deletes.length;
+        const actionableCount = autoPlan.updates.length + autoPlan.creates.length + autoPlan.renames.length + autoPlan.deletes.length;
         const blockedMessage = this.getAutoSyncBlockedMessage(blockedPlan);
         this.logAutoSyncDebug(`pushMirrorToOverleaf plan actionable=${actionableCount} blocked=${blockedMessage || 'none'}`);
         if (actionableCount === 0) {
@@ -2671,7 +3440,9 @@ export class CodexBridgeProvider {
             this.showAutoSyncReviewReminder(warning, this.getPendingReviewCount(blockedPlan));
         } else {
             this.rememberAutoSyncWarning(undefined);
-            this.setMirrorReadyStatus(vscode.l10n.t('Auto Sync is ready.'));
+            this.setMirrorReadyStatus(vscode.l10n.t('Auto Sync pushed {count} safe mirror change(s).', {
+                count: actionableCount,
+            }));
         }
     }
 
@@ -2688,6 +3459,10 @@ export class CodexBridgeProvider {
         }
     }
 
+    private shouldPreferLocal(remotePath: string) {
+        return this.forcedLocalPaths.has(remotePath);
+    }
+
     private async buildProjectSyncPlan(exportRoot: vscode.Uri, manifest: SyncManifest) {
         const remoteFiles = await this.readProjectFiles();
         const localFiles = await this.listLocalMirrorFiles(exportRoot);
@@ -2698,6 +3473,7 @@ export class CodexBridgeProvider {
         const plan: ProjectSyncPlan = {
             updates: [],
             creates: [],
+            renames: [],
             deletes: [],
             alreadyCurrent: [],
             conflicts: [],
@@ -2709,6 +3485,7 @@ export class CodexBridgeProvider {
         for (const manifestEntry of manifest.files) {
             const localFile = localByPath.get(manifestEntry.remotePath);
             const remoteFile = remoteByPath.get(manifestEntry.remotePath);
+            const preferLocal = this.shouldPreferLocal(manifestEntry.remotePath);
 
             if (!localFile) {
                 if (!remoteFile) {
@@ -2716,6 +3493,10 @@ export class CodexBridgeProvider {
                 }
 
                 const remoteHash = this.hashContent(remoteFile.content, remoteFile.entityType);
+                if (preferLocal) {
+                    plan.deletes.push(manifestEntry);
+                    continue;
+                }
                 if (remoteFile.entityType !== manifestEntry.entityType || remoteHash !== manifestEntry.hash) {
                     plan.conflicts.push({
                         remotePath: manifestEntry.remotePath,
@@ -2732,12 +3513,29 @@ export class CodexBridgeProvider {
             if (localHash === manifestEntry.hash) {
                 plan.unchangedCount += 1;
                 if (!remoteFile) {
+                    if (preferLocal && manifestEntry.entityType === 'doc' && localFile.isText) {
+                        plan.creates.push({
+                            ...localFile,
+                            hash: this.hashContent(localFile.content, 'doc'),
+                            content: this.normalizeDocContent(localFile.content),
+                        });
+                        continue;
+                    }
                     plan.stale.push({
                         remotePath: manifestEntry.remotePath,
                         reason: vscode.l10n.t('Unchanged locally, but the Overleaf copy is missing.'),
                     });
                 } else {
                     const remoteHash = this.hashContent(remoteFile.content, remoteFile.entityType);
+                    if (preferLocal && remoteFile.entityType === 'doc' && manifestEntry.entityType === 'doc' && localFile.isText && remoteHash !== manifestEntry.hash) {
+                        plan.updates.push({
+                            ...localFile,
+                            hash: this.hashContent(localFile.content, 'doc'),
+                            baseContent: this.normalizeDocContent(remoteFile.content),
+                            content: this.normalizeDocContent(localFile.content),
+                        });
+                        continue;
+                    }
                     if (remoteFile.entityType !== manifestEntry.entityType || remoteHash !== manifestEntry.hash) {
                         plan.stale.push({
                             remotePath: manifestEntry.remotePath,
@@ -2749,6 +3547,14 @@ export class CodexBridgeProvider {
             }
 
             if (!remoteFile) {
+                if (preferLocal && manifestEntry.entityType === 'doc' && localFile.isText) {
+                    plan.creates.push({
+                        ...localFile,
+                        hash: this.hashContent(localFile.content, 'doc'),
+                        content: this.normalizeDocContent(localFile.content),
+                    });
+                    continue;
+                }
                 plan.conflicts.push({
                     remotePath: manifestEntry.remotePath,
                     reason: vscode.l10n.t('Changed locally, but the Overleaf copy is missing.'),
@@ -2763,6 +3569,16 @@ export class CodexBridgeProvider {
                     entityType: remoteFile.entityType,
                     text: this.isTextDocCandidate(manifestEntry.remotePath, remoteFile.content),
                     hash: localHash,
+                });
+                continue;
+            }
+
+            if (preferLocal && manifestEntry.entityType === 'doc' && remoteFile.entityType === 'doc' && localFile.isText) {
+                plan.updates.push({
+                    ...localFile,
+                    hash: this.hashContent(localFile.content, 'doc'),
+                    baseContent: this.normalizeDocContent(remoteFile.content),
+                    content: this.normalizeDocContent(localFile.content),
                 });
                 continue;
             }
@@ -2818,6 +3634,16 @@ export class CodexBridgeProvider {
                     continue;
                 }
 
+                if (this.shouldPreferLocal(localFile.remotePath) && remoteFile.entityType === 'doc' && localFile.isText) {
+                    plan.updates.push({
+                        ...localFile,
+                        hash: this.hashContent(localFile.content, 'doc'),
+                        baseContent: this.normalizeDocContent(remoteFile.content),
+                        content: this.normalizeDocContent(localFile.content),
+                    });
+                    continue;
+                }
+
                 plan.conflicts.push({
                     remotePath: localFile.remotePath,
                     reason: vscode.l10n.t('The mirror has a new file, but Overleaf already has a different file at that path.'),
@@ -2840,6 +3666,11 @@ export class CodexBridgeProvider {
             });
         }
 
+        const renamed = this.detectProjectSyncRenames(plan.creates, plan.deletes);
+        plan.creates = renamed.creates;
+        plan.renames = renamed.renames;
+        plan.deletes = renamed.deletes;
+
         return plan;
     }
 
@@ -2854,6 +3685,7 @@ export class CodexBridgeProvider {
         const summaryParts = [
             vscode.l10n.t('{count} update(s)', {count: plan.updates.length}),
             vscode.l10n.t('{count} new file(s)', {count: plan.creates.length}),
+            vscode.l10n.t('{count} rename/move(s)', {count: plan.renames.length}),
             vscode.l10n.t('{count} delete(s)', {count: plan.deletes.length}),
         ];
 
@@ -2882,7 +3714,7 @@ export class CodexBridgeProvider {
     }
 
     private async applyProjectSyncPlan(exportRoot: vscode.Uri, manifest: SyncManifest, plan: ProjectSyncPlan) {
-        this.logAutoSyncDebug(`applyProjectSyncPlan start (updates=${plan.updates.length}, creates=${plan.creates.length}, deletes=${plan.deletes.length})`);
+        this.logAutoSyncDebug(`applyProjectSyncPlan start (updates=${plan.updates.length}, creates=${plan.creates.length}, renames=${plan.renames.length}, deletes=${plan.deletes.length})`);
         const nextManifestEntries = new Map(manifest.files.map((entry) => [entry.remotePath, entry]));
 
         for (const entry of plan.alreadyCurrent) {
@@ -2892,7 +3724,14 @@ export class CodexBridgeProvider {
         for (const update of plan.updates) {
             const uri = this.remotePathToUri(update.remotePath);
             this.logAutoSyncDebug(`applyProjectSyncPlan update ${update.remotePath}`);
-            await this.vfs.writeFile(uri, update.content, false, true);
+            await this.retryMirrorOperation(vscode.l10n.t('syncing text update {fileName}', {
+                fileName: this.remotePathToRelativePath(update.remotePath),
+            }), async () => {
+                await this.vfs.writeFile(uri, update.content, false, true);
+            });
+            this.recordMirrorActivity('info', vscode.l10n.t('Synced text update: {fileName}', {
+                fileName: this.remotePathToRelativePath(update.remotePath),
+            }));
             nextManifestEntries.set(update.remotePath, {
                 remotePath: update.remotePath,
                 entityType: 'doc',
@@ -2901,9 +3740,36 @@ export class CodexBridgeProvider {
             });
         }
 
+        for (const rename of plan.renames) {
+            const oldUri = this.remotePathToUri(rename.fromRemotePath);
+            const newUri = this.remotePathToUri(rename.toRemotePath);
+            this.logAutoSyncDebug(`applyProjectSyncPlan rename ${rename.fromRemotePath} -> ${rename.toRemotePath}`);
+            await this.ensureRemoteDirectory(rename.toRemotePath);
+            await this.retryMirrorOperation(vscode.l10n.t('renaming {fileName}', {
+                fileName: this.remotePathToRelativePath(rename.toRemotePath),
+            }), async () => {
+                await vscode.workspace.fs.rename(oldUri, newUri, {overwrite: false});
+            });
+            this.recordMirrorActivity('info', vscode.l10n.t('Synced rename/move: {from} -> {to}', {
+                from: this.remotePathToRelativePath(rename.fromRemotePath),
+                to: this.remotePathToRelativePath(rename.toRemotePath),
+            }));
+            await this.deleteEmptyRemoteParentDirectories(rename.fromRemotePath);
+            nextManifestEntries.delete(rename.fromRemotePath);
+            nextManifestEntries.set(rename.toRemotePath, {
+                remotePath: rename.toRemotePath,
+                entityType: rename.entityType,
+                text: rename.entityType === 'doc',
+                hash: rename.hash,
+            });
+        }
+
         for (const create of plan.creates) {
             this.logAutoSyncDebug(`applyProjectSyncPlan create ${create.remotePath}`);
             await this.createTextDocument(create.remotePath, create.content);
+            this.recordMirrorActivity('info', vscode.l10n.t('Synced new file: {fileName}', {
+                fileName: this.remotePathToRelativePath(create.remotePath),
+            }));
             nextManifestEntries.set(create.remotePath, {
                 remotePath: create.remotePath,
                 entityType: 'doc',
@@ -2914,9 +3780,19 @@ export class CodexBridgeProvider {
 
         for (const deletion of plan.deletes) {
             this.logAutoSyncDebug(`applyProjectSyncPlan delete ${deletion.remotePath}`);
-            await vscode.workspace.fs.delete(this.remotePathToUri(deletion.remotePath), {recursive: true, useTrash: false});
+            await this.retryMirrorOperation(vscode.l10n.t('deleting {fileName}', {
+                fileName: this.remotePathToRelativePath(deletion.remotePath),
+            }), async () => {
+                await vscode.workspace.fs.delete(this.remotePathToUri(deletion.remotePath), {recursive: true, useTrash: false});
+            });
+            this.recordMirrorActivity('warn', vscode.l10n.t('Synced delete: {fileName}', {
+                fileName: this.remotePathToRelativePath(deletion.remotePath),
+            }));
+            await this.deleteEmptyRemoteParentDirectories(deletion.remotePath);
             nextManifestEntries.delete(deletion.remotePath);
         }
+
+        await this.syncRemoteDirectoryStructure(exportRoot);
 
         const updatedManifest: SyncManifest = {
             ...manifest,
@@ -2931,6 +3807,14 @@ export class CodexBridgeProvider {
             new TextEncoder().encode(JSON.stringify(updatedManifest, null, 2)),
         );
         await this.writeBridgeMetadata(exportRoot, updatedManifest);
+        for (const remotePath of [
+            ...plan.updates.map((item) => item.remotePath),
+            ...plan.creates.map((item) => item.remotePath),
+            ...plan.deletes.map((item) => item.remotePath),
+            ...plan.renames.flatMap((item) => [item.fromRemotePath, item.toRemotePath]),
+        ]) {
+            this.forcedLocalPaths.delete(remotePath);
+        }
         this.logAutoSyncDebug('applyProjectSyncPlan wrote updated manifest');
     }
 
@@ -3002,7 +3886,7 @@ export class CodexBridgeProvider {
         }
 
         const selectedPlan = this.buildSelectedProjectSyncPlan(plan, selectedTargets);
-        const selectedActionableCount = selectedPlan.updates.length + selectedPlan.creates.length + selectedPlan.deletes.length;
+        const selectedActionableCount = selectedPlan.updates.length + selectedPlan.creates.length + selectedPlan.renames.length + selectedPlan.deletes.length;
         if (selectedActionableCount === 0) {
             vscode.window.showInformationMessage(options.noEffectSelectionMessage);
             return undefined;
@@ -3017,11 +3901,12 @@ export class CodexBridgeProvider {
 
     private buildSyncCompletionMessage(plan: ProjectSyncPlan, selectedCount: number, totalSelectableChanges: number) {
         const result = vscode.l10n.t(
-            'Synced {selected} reviewed change(s) across {updates} update(s), {creates} new file(s), and {deletes} delete(s).',
+            'Synced {selected} reviewed change(s) across {updates} update(s), {creates} new file(s), {renames} rename/move(s), and {deletes} delete(s).',
             {
                 selected: selectedCount,
                 updates: plan.updates.length,
                 creates: plan.creates.length,
+                renames: plan.renames.length,
                 deletes: plan.deletes.length,
             },
         );
@@ -3036,28 +3921,81 @@ export class CodexBridgeProvider {
         return tail ? `${result} ${tail}.` : result;
     }
 
-    async syncMirrorSyncTargets(targets: MirrorSyncPanelTarget[]) {
-        const prepared = await this.prepareProjectSyncPlan();
+    private detectProjectSyncRenames(creates: ProjectSyncCreate[], deletes: SyncManifestEntry[]) {
+        const createsByHash = new Map<string, ProjectSyncCreate[]>();
+        for (const create of creates) {
+            const bucket = createsByHash.get(create.hash) || [];
+            bucket.push(create);
+            createsByHash.set(create.hash, bucket);
+        }
+
+        const matchedCreatePaths = new Set<string>();
+        const matchedDeletePaths = new Set<string>();
+        const renames: ProjectSyncRename[] = [];
+
+        for (const deletion of deletes) {
+            const candidates = createsByHash.get(deletion.hash);
+            if (!candidates || candidates.length === 0) {
+                continue;
+            }
+
+            const matchIndex = candidates.findIndex((candidate) => {
+                if (matchedCreatePaths.has(candidate.remotePath)) {
+                    return false;
+                }
+                if (candidate.remotePath === deletion.remotePath) {
+                    return false;
+                }
+                return deletion.entityType === 'doc' ? candidate.isText : !candidate.isText;
+            });
+            if (matchIndex < 0) {
+                continue;
+            }
+
+            const [create] = candidates.splice(matchIndex, 1);
+            matchedCreatePaths.add(create.remotePath);
+            matchedDeletePaths.add(deletion.remotePath);
+            renames.push({
+                fromRemotePath: deletion.remotePath,
+                toRemotePath: create.remotePath,
+                entityType: deletion.entityType,
+                hash: deletion.hash,
+            });
+        }
+
+        return {
+            renames: renames.sort((left, right) => left.toRemotePath.localeCompare(right.toRemotePath)),
+            creates: creates.filter((create) => !matchedCreatePaths.has(create.remotePath)),
+            deletes: deletes.filter((deletion) => !matchedDeletePaths.has(deletion.remotePath)),
+        };
+    }
+
+    async syncMirrorSyncTargets(targets: MirrorSyncPanelTarget[], options: SyncMirrorTargetsOptions = {}) {
+        const confirm = options.confirm !== false;
+        const showMessage = options.showMessage !== false;
+        const prepared = await this.prepareProjectSyncPlan({interactive: confirm});
         if (!prepared) {
             return false;
         }
 
         const selectedPlan = this.buildSelectedProjectSyncPlan(prepared.plan, targets as SyncQuickPickTarget[]);
-        const selectedActionableCount = selectedPlan.updates.length + selectedPlan.creates.length + selectedPlan.deletes.length;
+        const selectedActionableCount = selectedPlan.updates.length + selectedPlan.creates.length + selectedPlan.renames.length + selectedPlan.deletes.length;
         if (selectedActionableCount === 0) {
             vscode.window.showInformationMessage(vscode.l10n.t('The approved mirror changes do not change Overleaf yet.'));
             return false;
         }
 
-        const confirmation = await vscode.window.showWarningMessage(
-            vscode.l10n.t('Sync the approved mirror changes back to Overleaf?\n{summary}', {
-                summary: this.buildSyncSummary(selectedPlan),
-            }),
-            {modal: true},
-            vscode.l10n.t('Sync Approved'),
-        );
-        if (confirmation !== vscode.l10n.t('Sync Approved')) {
-            return false;
+        if (confirm) {
+            const confirmation = await vscode.window.showWarningMessage(
+                vscode.l10n.t('Sync the approved mirror changes back to Overleaf?\n{summary}', {
+                    summary: this.buildSyncSummary(selectedPlan),
+                }),
+                {modal: true},
+                vscode.l10n.t('Sync Approved'),
+            );
+            if (confirmation !== vscode.l10n.t('Sync Approved')) {
+                return false;
+            }
         }
 
         await vscode.window.withProgress({
@@ -3069,18 +4007,140 @@ export class CodexBridgeProvider {
             await this.applyProjectSyncPlan(prepared.exportRoot, prepared.manifest, selectedPlan);
         });
 
-        const totalSelectableChanges = prepared.plan.updates.length + prepared.plan.creates.length + prepared.plan.deletes.length;
+        const totalSelectableChanges = prepared.plan.updates.length + prepared.plan.creates.length + prepared.plan.renames.length + prepared.plan.deletes.length;
         const message = this.buildSyncCompletionMessage(selectedPlan, targets.length, totalSelectableChanges);
-        vscode.window.showInformationMessage(message);
+        if (showMessage) {
+            vscode.window.showInformationMessage(message);
+        }
         this.recordMirrorActivity('info', message);
         this.latestMirrorSyncPlan = undefined;
         this.scheduleMirrorSyncPanelRefresh();
         return true;
     }
 
+    async keepLocalMirrorIssue(issue: MirrorSyncIssueSnapshot, options: SyncMirrorTargetsOptions = {}) {
+        this.forcedLocalPaths.add(issue.remotePath);
+        const prepared = await this.prepareProjectSyncPlan({interactive: options.confirm !== false});
+        if (!prepared) {
+            this.forcedLocalPaths.delete(issue.remotePath);
+            return false;
+        }
+
+        const targets = this.collectTargetsForRemotePath(prepared.plan, issue.remotePath);
+        if (targets.length === 0) {
+            this.forcedLocalPaths.delete(issue.remotePath);
+            if (options.showMessage !== false) {
+                vscode.window.showWarningMessage(vscode.l10n.t('No syncable local action is available for {fileName}.', {
+                    fileName: this.remotePathToRelativePath(issue.remotePath),
+                }));
+            }
+            return false;
+        }
+
+        const applied = await this.syncMirrorSyncTargets(targets, options);
+        if (!applied) {
+            this.forcedLocalPaths.delete(issue.remotePath);
+        }
+        return applied;
+    }
+
+    private async refreshSingleMirrorIssueFromOverleaf(issue: MirrorSyncIssueSnapshot, exportRoot: vscode.Uri, manifest: SyncManifest) {
+        let remoteContent: Uint8Array | undefined;
+        let remoteEntityType: 'doc' | 'file' = 'doc';
+        try {
+            remoteContent = await this.readRemoteFile(issue.remotePath);
+            const resolved = await this.vfs._resolveUri(this.remotePathToUri(issue.remotePath));
+            if (resolved.fileType === 'file') {
+                remoteEntityType = 'file';
+            }
+        } catch {
+            remoteContent = undefined;
+        }
+
+        const nextManifestEntries = new Map(manifest.files.map((entry) => [entry.remotePath, entry]));
+        this.muteLocalMirrorEvents();
+        if (remoteContent) {
+            await this.writeMirrorFile(exportRoot, issue.remotePath, remoteContent);
+            nextManifestEntries.set(issue.remotePath, {
+                remotePath: issue.remotePath,
+                entityType: remoteEntityType,
+                text: this.isTextDocCandidate(issue.remotePath, remoteContent),
+                hash: this.hashContent(remoteContent, remoteEntityType),
+            });
+            this.recordMirrorActivity('info', vscode.l10n.t('Kept Overleaf version for {fileName}', {
+                fileName: this.remotePathToRelativePath(issue.remotePath),
+            }));
+        } else {
+            const remoteSegments = issue.remotePath.split('/').filter(Boolean);
+            const localUri = vscode.Uri.joinPath(exportRoot, ...remoteSegments);
+            try {
+                await vscode.workspace.fs.delete(localUri, {recursive: false, useTrash: false});
+            } catch {
+                // Ignore missing local files.
+            }
+            await this.deleteEmptyLocalParentDirectories(exportRoot, issue.remotePath);
+            nextManifestEntries.delete(issue.remotePath);
+            this.recordMirrorActivity('warn', vscode.l10n.t('Accepted Overleaf delete for {fileName}', {
+                fileName: this.remotePathToRelativePath(issue.remotePath),
+            }));
+        }
+
+        await this.syncLocalDirectoryStructure(exportRoot);
+        const nextManifest: SyncManifest = {
+            ...manifest,
+            projectName: this.vfs.projectName,
+            updatedAt: new Date().toISOString(),
+            files: Array.from(nextManifestEntries.values()).sort((left, right) => left.remotePath.localeCompare(right.remotePath)),
+        };
+        await vscode.workspace.fs.writeFile(
+            this.getSyncManifestUri(exportRoot),
+            new TextEncoder().encode(JSON.stringify(nextManifest, null, 2)),
+        );
+        await this.writeBridgeMetadata(exportRoot, nextManifest);
+        this.forcedLocalPaths.delete(issue.remotePath);
+        this.latestMirrorSyncPlan = undefined;
+        this.scheduleMirrorSyncPanelRefresh();
+    }
+
+    async keepRemoteMirrorIssue(issue: MirrorSyncIssueSnapshot, options: SyncMirrorTargetsOptions = {}) {
+        if (options.confirm !== false) {
+            const confirmation = await vscode.window.showWarningMessage(
+                vscode.l10n.t('Replace the local mirror copy with the current Overleaf version for {fileName}?', {
+                    fileName: this.remotePathToRelativePath(issue.remotePath),
+                }),
+                {modal: true},
+                vscode.l10n.t('Keep Overleaf'),
+            );
+            if (confirmation !== vscode.l10n.t('Keep Overleaf')) {
+                return false;
+            }
+        }
+
+        const ensured = await this.ensureProjectMirrorReady({
+            interactive: options.confirm !== false,
+            progressTitle: options.confirm !== false ? vscode.l10n.t('Preparing project mirror...') : undefined,
+        });
+        if (!ensured) {
+            return false;
+        }
+
+        await vscode.window.withProgress({
+            location: vscode.ProgressLocation.Notification,
+            title: vscode.l10n.t('Updating the local mirror from Overleaf...'),
+        }, async () => {
+            await this.refreshSingleMirrorIssueFromOverleaf(issue, ensured.rootUri, ensured.manifest);
+        });
+        if (options.showMessage !== false) {
+            vscode.window.showInformationMessage(vscode.l10n.t('Updated the local mirror from Overleaf for {fileName}.', {
+                fileName: this.remotePathToRelativePath(issue.remotePath),
+            }));
+        }
+        return true;
+    }
+
     private async runProjectSyncReview(prepared: PreparedProjectSyncPlan, options: SyncSelectionPromptOptions) {
         const {exportRoot, manifest, plan} = prepared;
-        const actionableCount = plan.updates.length + plan.creates.length + plan.deletes.length;
+        const actionableCount = plan.updates.length + plan.creates.length + plan.renames.length + plan.deletes.length;
         if (actionableCount === 0) {
             this.showNoActionableSyncPlan(plan);
             return;
@@ -3389,6 +4449,9 @@ export class CodexBridgeProvider {
             vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.openMirrorSyncTarget`, async (target: MirrorSyncPanelTarget) => {
                 await this.openMirrorSyncTarget(target);
             }),
+            vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.openMirrorSyncIssue`, async (issue: MirrorSyncIssueSnapshot) => {
+                await this.openMirrorSyncIssue(issue);
+            }),
             vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.toggleMirrorSyncTargetApproval`, async (target: MirrorSyncPanelTarget) => {
                 await this.mirrorSyncPanel.toggleTargetApproval(target);
             }),
@@ -3406,6 +4469,12 @@ export class CodexBridgeProvider {
             }),
             vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.syncApprovedMirrorChanges`, async () => {
                 await this.mirrorSyncPanel.syncApprovedTargets();
+            }),
+            vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.keepLocalMirrorIssue`, async (issue: MirrorSyncIssueSnapshot) => {
+                await this.mirrorSyncPanel.keepLocalIssue(issue);
+            }),
+            vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.keepRemoteMirrorIssue`, async (issue: MirrorSyncIssueSnapshot) => {
+                await this.mirrorSyncPanel.keepRemoteIssue(issue);
             }),
             vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.copySelectionSnapshotPath`, async () => {
                 await this.copySnapshotPath('selection');

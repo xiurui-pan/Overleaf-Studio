@@ -285,17 +285,20 @@ The review view is located in the Explorer sidebar and mirrors Overleaf review t
 - Threads are grouped as `file -> Open / Resolved -> thread -> messages`.
 - The currently active `.tex` file is expanded automatically, while unrelated files stay collapsed.
 - Resolved threads stay under a separate `Resolved` bucket, which is collapsed by default.
+- Quoted ranges are re-located from surrounding context when nearby text shifts, so highlights survive ordinary edits more often and are restored again after reloads.
 
 The review panel and editor decorations stay linked in both directions:
 
 - Clicking a thread or message in the review view opens the document and selects the quoted text range.
 - Clicking an unresolved highlighted range in the editor reveals the matching thread in the review panel.
+- Clicking a resolved highlighted range keeps the resolved bucket collapsed unless you explicitly reopen it from the tree.
 - The gutter icon and text highlight remain visible in the editor so you can see exactly where each thread belongs.
 
 Comment actions are available directly from VS Code:
 
 - Select text in an Overleaf document and use **"Overleaf: Add Comment"** from the editor context menu.
 - Reply, resolve, reopen, edit, delete a message, or delete a resolved thread from the review tree context menu.
+- Resolve and other thread actions live in the tree context menu instead of overlay buttons, so the thread summary stays readable when the editor highlight is focused.
 - Use **"Focus on Review View"** from the Command Palette to jump to the panel quickly.
 
 #### Project History View
@@ -334,7 +337,7 @@ Overleaf Workshop can export the current project to a stable local mirror folder
 
 #### Export the Project Mirror
 
-Open any remote Overleaf `.tex` file and use **Export Project** from the editor toolbar.
+Open any remote Overleaf `.tex` file and use **Copy Bridge Metadata Path** or any mirror-sync command to initialize the mirror when needed.
 
 - The export writes the original project files to a project-specific folder under the extension storage.
 - The same project reuses the same export folder on later sessions; exporting again refreshes that mirror in place.
@@ -344,9 +347,15 @@ Open any remote Overleaf `.tex` file and use **Export Project** from the editor 
 For command-palette workflows, the extension also provides read-only snapshot commands for the current file, selection, and whole project.
 Review Sync, Refresh Project Mirror, and Auto Sync can also auto-initialize that mirror for the current project if it does not exist yet.
 
+The compact editor toolbar keeps three mirror-related shortcuts:
+
+- **Copy Bridge Metadata Path**
+- **Mirror Sync Mode...**
+- **Refresh Project Mirror**
+
 #### Review Before Sync
 
-There are two sync commands on the editor toolbar for remote Overleaf files:
+There are two reviewed sync commands for remote Overleaf files, available from the Command Palette, the **Mirror Sync** explorer, and exported-file CodeLens:
 
 - **Review + Sync All**: opens the review picker with every detected change preselected.
 - **Review Sync**: opens the same picker with nothing preselected, so you approve only the chunks you want.
@@ -370,12 +379,18 @@ You can approve changes in three ways:
 
 The `Diff` action opens a larger side-by-side preview so you can inspect the exact local-to-Overleaf patch before approving it.
 
+When a file lands in an issue bucket, the tree context menu also lets you:
+
+- **Open Mirror Issue** to jump straight into the local-vs-Overleaf diff,
+- **Keep Local Version** to push the reviewed local side,
+- **Keep Overleaf Version** to refresh that single file back into the mirror.
+
 #### Mirror Sync Mode
 
 Use **Mirror Sync Mode...** from the command palette to switch how the exported project mirror behaves:
 
 - **Legacy review sync**: the default reviewed workflow. Mirror changes only go back to Overleaf after you confirm them in **Review + Sync All** or **Review Sync**.
-- **Auto Sync (experimental)**: safe text edits, text-file creates, and safe text-file deletes are synced automatically in both directions between Overleaf and the local mirror. Deletes that would remove a document with review threads, local rename/move operations, plus conflicts, stale files, and other unsupported cases, stay on the reviewed workflow and show a warning instead of syncing automatically.
+- **Auto Sync (experimental)**: safe text edits, text-file creates, safe rename/move/folder changes, and safe text-file deletes are synced automatically in both directions between Overleaf and the local mirror. Deletes that would remove a document with review threads, review-anchor-sensitive edits, conflicts, stale files, and other unsupported cases stay on the reviewed workflow and show a warning instead of syncing automatically.
 
 The status bar exposes a compact mirror-sync indicator:
 
@@ -384,7 +399,7 @@ The status bar exposes a compact mirror-sync indicator:
 - `Mirror Paused`: Auto Sync hit an error and needs attention.
 
 When the status bar shows `Mirror Review`, clicking it opens **Review Sync** directly. In other states it opens the mirror-sync mode or refresh action that best matches the current state.
-The same status information is also reflected in the **Mirror Sync** explorer together with recent activity so auto-sync behavior is easier to audit.
+The same status information is also reflected in the **Mirror Sync** explorer together with recent activity so auto-sync behavior is easier to audit. Auto Sync also retries transient write failures and reports recoveries or blocked files in both the activity log and user-facing warnings.
 
 #### Refresh the Mirror Without Re-exporting
 
@@ -402,7 +417,27 @@ While the review picker is open, the active chunk opens a larger diff preview be
 - The side-by-side diff preview updates as you move between items.
 - Existing text documents are synced through character-level updates so review highlights and quoted ranges are less likely to break.
 
-Text file creation and deletion are supported by the reviewed sync flow, and safe text-file creates/deletes can also flow through Auto Sync. Binary file uploads are still out of scope for mirror sync.
+#### Bridge Metadata and External Protocol
+
+The bridge metadata is designed so external tools can find the mirror without hardcoded machine-specific paths:
+
+- `.overleaf-workshop-bridge.json` inside the exported mirror records the project mirror root and the shared bridge metadata file.
+- `bridge.json` in extension storage records the stable mirror path, current sync mode, binary policy, and the request/response file locations for automation.
+- `bridge-request.json` and `bridge-response.json` provide a simple file-based write-back protocol for external tools.
+
+The current protocol supports these request actions:
+
+- `refreshStatus`: ask the extension to rescan mirror state and write back the current sync snapshot.
+- `syncApproved`: request a reviewed sync for one or more approved files/chunks.
+- `keepLocal`: resolve an issue by pushing the local side.
+- `keepRemote`: resolve an issue by re-pulling the Overleaf side into the mirror.
+
+#### Binary and Non-text Files
+
+Text file creation, deletion, rename, and safe text updates are supported by the reviewed sync flow, and safe text/file-structure changes can also flow through Auto Sync.
+
+- Binary rename/move can be mirrored when the old and new files are matched safely.
+- Binary create/overwrite remains intentionally blocked for now and is surfaced as a review/unsupported case instead of being pushed automatically.
 
 ### Local Replica (Source Control)
 > [!WARNING]
