@@ -13,7 +13,13 @@ import {
     VirtualFileSystem
 } from '../core/remoteFileSystemProvider';
 import { ROOT_NAME } from '../consts';
-import { buildQuotedContext, findApproximateQuotedLocation, QuotedContext, rebaseQuotedLocationThroughDiff } from './reviewQuotedLocation';
+import {
+    buildQuotedContext,
+    computeQuotedTextDiff,
+    findApproximateQuotedLocation,
+    QuotedContext,
+    rebaseQuotedLocationThroughComputedDiff,
+} from './reviewQuotedLocation';
 import { LocalReplicaSCMProvider } from '../scm/localReplicaSCM';
 
 type ReviewDecorationKind = 'openComment' | 'resolvedComment';
@@ -314,12 +320,16 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
     private reloadTask?: NodeJS.Timeout;
     private pollTask?: NodeJS.Timeout;
     private persistAnchorSnapshotsTask?: NodeJS.Timeout;
+    private decorationRefreshTask?: NodeJS.Timeout;
     private pollRefreshInFlight = false;
+    private decorationRefreshInFlight = false;
+    private pendingDecorationRefresh = false;
     private rootItems: ReviewTreeItem[] = [];
     private readonly parentLookup = new Map<ReviewTreeItem, ReviewTreeItem>();
     private readonly childrenLookup = new Map<ReviewTreeItem, ReviewTreeItem[]>();
     private readonly fileLookup = new Map<string, ReviewFileItem>();
     private readonly threadLookup = new Map<string, ReviewThreadItem>();
+    private readonly recentDocumentEditTimestamps = new Map<string, number>();
     private activeReviewDocId?: string;
     private lastSelectionThreadId?: string;
     private pendingSelectedFileDocId?: string;
@@ -353,6 +363,7 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
         this.reloadTask && clearTimeout(this.reloadTask);
         this.pollTask && clearInterval(this.pollTask);
         this.persistAnchorSnapshotsTask && clearTimeout(this.persistAnchorSnapshotsTask);
+        this.decorationRefreshTask && clearTimeout(this.decorationRefreshTask);
         this.onDidChangeTreeDataEmitter.dispose();
         this.reviewView.dispose();
         this.openCommentDecoration.dispose();
@@ -388,7 +399,7 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
                     this.scheduleReload(250);
                     return;
                 }
-                void this.refreshDecorations();
+                this.scheduleDecorationRefresh(0);
             },
             onConnectionAccepted: () => this.scheduleReload(100),
         });
@@ -403,6 +414,41 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
         this.reloadTask = setTimeout(() => {
             void this.initialize(true);
         }, delay);
+    }
+
+    private scheduleDecorationRefresh(delay: number = 0) {
+        this.decorationRefreshTask && clearTimeout(this.decorationRefreshTask);
+        this.decorationRefreshTask = setTimeout(() => {
+            this.decorationRefreshTask = undefined;
+            void this.runDecorationRefresh();
+        }, delay);
+    }
+
+    private async runDecorationRefresh() {
+        if (this.decorationRefreshInFlight) {
+            this.pendingDecorationRefresh = true;
+            return;
+        }
+
+        this.decorationRefreshInFlight = true;
+        try {
+            await this.refreshDecorations();
+        } finally {
+            this.decorationRefreshInFlight = false;
+            if (this.pendingDecorationRefresh) {
+                this.pendingDecorationRefresh = false;
+                this.scheduleDecorationRefresh(0);
+            }
+        }
+    }
+
+    private markDocumentRecentlyEdited(document: vscode.TextDocument) {
+        this.recentDocumentEditTimestamps.set(document.uri.toString(), Date.now());
+    }
+
+    private wasDocumentEditedRecently(document: vscode.TextDocument, windowMs: number = 250) {
+        const editedAt = this.recentDocumentEditTimestamps.get(document.uri.toString());
+        return editedAt !== undefined && (Date.now() - editedAt) < windowMs;
     }
 
     private getAnchorSnapshotStorageKey() {
@@ -485,7 +531,7 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
 
     private async initialize(force: boolean = false) {
         if (this.initialized && !force) {
-            await this.refreshDecorations();
+            await this.runDecorationRefresh();
             return;
         }
 
@@ -512,7 +558,7 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
         this.pruneAnchorSnapshots();
         await this.syncActiveReviewDocument(vscode.window.activeTextEditor);
         this.refreshTree();
-        await this.refreshDecorations();
+        await this.runDecorationRefresh();
         await this.syncReviewViewToEditor(vscode.window.activeTextEditor, false);
         await this.applyPendingFileSelection();
     }
@@ -811,13 +857,20 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
         previousText: string,
         nextText: string,
     ) {
+        const textDiff = computeQuotedTextDiff(previousText, nextText);
         for (const comment of this.reviewRecords[docId]?.comments || []) {
             const baseLocation = this.resolvePreferredAnchorLocationFromText(docId, comment, previousText);
             if (!baseLocation) {
                 continue;
             }
 
-            const rebased = rebaseQuotedLocationThroughDiff(previousText, nextText, baseLocation.offset, baseLocation.length);
+            const rebased = rebaseQuotedLocationThroughComputedDiff(
+                previousText.length,
+                nextText,
+                textDiff,
+                baseLocation.offset,
+                baseLocation.length,
+            );
             if (rebased && rebased.length > 0) {
                 this.updateAnchorSnapshot(docId, comment.op.t, nextText, {
                     offset: rebased.offset,
@@ -907,19 +960,25 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
     }
 
     private async handleTextDocumentChanged(event: vscode.TextDocumentChangeEvent) {
+        this.markDocumentRecentlyEdited(event.document);
         const {fileType, fileId} = await this.resolveDocumentIdentity(event.document);
         if (fileType !== 'doc' || !fileId) {
-            await this.refreshDecorations();
             return;
         }
 
         const nextText = event.document.getText();
         const previousText = this.documentTextSnapshots.get(fileId);
+        this.rememberDocumentTextSnapshot(fileId, nextText);
+
+        const comments = this.reviewRecords[fileId]?.comments || [];
+        if (comments.length === 0) {
+            return;
+        }
+
         if (previousText !== undefined && previousText !== nextText) {
             this.rebaseAnchorSnapshotsFromDocumentDiff(event.document, fileId, previousText, nextText);
         }
-        this.rememberDocumentTextSnapshot(fileId, nextText);
-        await this.refreshDecorations();
+        this.scheduleDecorationRefresh(120);
     }
 
     private async resolveDocUri(docId: string) {
@@ -1116,12 +1175,19 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
                 return;
             }
 
+            const comments = this.reviewRecords[fileId]?.comments || [];
+            if (comments.length === 0) {
+                editor.setDecorations(this.openCommentDecoration, []);
+                editor.setDecorations(this.resolvedCommentDecoration, []);
+                return;
+            }
+
             const openOptions: vscode.DecorationOptions[] = [];
             const resolvedOptions: vscode.DecorationOptions[] = [];
             const documentText = editor.document.getText();
             this.rememberDocumentTextSnapshot(fileId, documentText);
 
-            for (const comment of this.reviewRecords[fileId]?.comments || []) {
+            for (const comment of comments) {
                 const thread = this.reviewThreads[comment.op.t] || comment.thread;
                 const location = this.resolveCommentLocation(editor.document, comment, fileId, documentText);
                 if (!thread) {
@@ -1338,7 +1404,7 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
             preview: false,
         });
         editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
-        await this.refreshDecorations();
+        await this.runDecorationRefresh();
         await this.revealThreadInReviewView(threadId);
     }
 
@@ -1561,14 +1627,20 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
                 await this.deleteResolvedThread(args);
             }),
             vscode.window.onDidChangeActiveTextEditor(() => {
-                void this.refreshDecorations();
+                this.scheduleDecorationRefresh(0);
                 void this.syncReviewViewToEditor(vscode.window.activeTextEditor, false);
             }),
             vscode.window.onDidChangeVisibleTextEditors(() => {
-                void this.refreshDecorations();
+                this.scheduleDecorationRefresh(0);
             }),
             vscode.window.onDidChangeTextEditorSelection((event) => {
                 if (event.kind === undefined) {
+                    return;
+                }
+                if (
+                    event.kind === vscode.TextEditorSelectionChangeKind.Keyboard &&
+                    this.wasDocumentEditedRecently(event.textEditor.document)
+                ) {
                     return;
                 }
                 void this.syncReviewViewToEditor(event.textEditor, true);
@@ -1577,7 +1649,7 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
                 void this.handleTextDocumentChanged(event);
             }),
             vscode.workspace.onDidSaveTextDocument(() => {
-                void this.refreshDecorations();
+                this.scheduleDecorationRefresh(0);
             }),
         ];
     }

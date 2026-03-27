@@ -13,6 +13,8 @@ export type QuotedContext = {
 type DiffTuple = [number, string];
 type OffsetBias = 'left' | 'right';
 
+export type QuotedTextDiff = DiffTuple[];
+
 function clampOffset(documentText: string, preferredOffset: number) {
     return Math.max(0, Math.min(preferredOffset, documentText.length));
 }
@@ -275,10 +277,24 @@ export function rebaseQuotedLocationThroughDiff(
     offset: number,
     length: number,
 ): ApproximateQuotedLocation | undefined {
-    const safeOffset = clampOffset(previousText, offset);
-    const safeLength = Math.max(0, Math.min(length, previousText.length - safeOffset));
+    const diffs = computeQuotedTextDiff(previousText, nextText);
+    return rebaseQuotedLocationThroughComputedDiff(previousText.length, nextText, diffs, offset, length);
+}
+
+export function computeQuotedTextDiff(previousText: string, nextText: string): QuotedTextDiff {
     const matcher = new diff_match_patch();
-    const diffs = matcher.diff_main(previousText, nextText, false) as DiffTuple[];
+    return matcher.diff_main(previousText, nextText, false) as DiffTuple[];
+}
+
+export function rebaseQuotedLocationThroughComputedDiff(
+    previousTextLength: number,
+    nextText: string,
+    diffs: QuotedTextDiff,
+    offset: number,
+    length: number,
+): ApproximateQuotedLocation | undefined {
+    const safeOffset = Math.max(0, Math.min(offset, previousTextLength));
+    const safeLength = Math.max(0, Math.min(length, previousTextLength - safeOffset));
 
     const nextStart = clampOffset(nextText, mapOffsetThroughDiff(diffs, safeOffset, 'left'));
     const nextEnd = clampOffset(nextText, mapOffsetThroughDiff(diffs, safeOffset + safeLength, 'right'));
