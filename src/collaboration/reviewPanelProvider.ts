@@ -321,9 +321,15 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
     private pollTask?: NodeJS.Timeout;
     private persistAnchorSnapshotsTask?: NodeJS.Timeout;
     private decorationRefreshTask?: NodeJS.Timeout;
+    private selectionSyncTask?: NodeJS.Timeout;
     private pollRefreshInFlight = false;
     private decorationRefreshInFlight = false;
     private pendingDecorationRefresh = false;
+    private selectionSyncInFlight = false;
+    private pendingSelectionSync?: {
+        editor?: vscode.TextEditor,
+        revealThread: boolean,
+    };
     private rootItems: ReviewTreeItem[] = [];
     private readonly parentLookup = new Map<ReviewTreeItem, ReviewTreeItem>();
     private readonly childrenLookup = new Map<ReviewTreeItem, ReviewTreeItem[]>();
@@ -364,6 +370,7 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
         this.pollTask && clearInterval(this.pollTask);
         this.persistAnchorSnapshotsTask && clearTimeout(this.persistAnchorSnapshotsTask);
         this.decorationRefreshTask && clearTimeout(this.decorationRefreshTask);
+        this.selectionSyncTask && clearTimeout(this.selectionSyncTask);
         this.onDidChangeTreeDataEmitter.dispose();
         this.reviewView.dispose();
         this.openCommentDecoration.dispose();
@@ -438,6 +445,45 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
             if (this.pendingDecorationRefresh) {
                 this.pendingDecorationRefresh = false;
                 this.scheduleDecorationRefresh(0);
+            }
+        }
+    }
+
+    private scheduleSelectionSync(editor?: vscode.TextEditor, revealThread: boolean = false, delay: number = 0) {
+        this.pendingSelectionSync = {editor, revealThread};
+        this.selectionSyncTask && clearTimeout(this.selectionSyncTask);
+        this.selectionSyncTask = setTimeout(() => {
+            this.selectionSyncTask = undefined;
+            void this.runSelectionSync();
+        }, delay);
+    }
+
+    private async runSelectionSync() {
+        if (this.selectionSyncInFlight) {
+            return;
+        }
+
+        const pending = this.pendingSelectionSync;
+        this.pendingSelectionSync = undefined;
+        if (!pending) {
+            return;
+        }
+
+        this.selectionSyncInFlight = true;
+        try {
+            await this.syncReviewViewToEditor(pending.editor, pending.revealThread);
+        } finally {
+            this.selectionSyncInFlight = false;
+            const nextPending = this.pendingSelectionSync as ({
+                editor?: vscode.TextEditor,
+                revealThread: boolean,
+            } | undefined);
+            if (nextPending !== undefined && !this.selectionSyncTask) {
+                this.scheduleSelectionSync(
+                    nextPending.editor,
+                    nextPending.revealThread,
+                    0,
+                );
             }
         }
     }
@@ -1637,13 +1683,20 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
                 if (event.kind === undefined) {
                     return;
                 }
+                if (!this.reviewView.visible) {
+                    return;
+                }
                 if (
                     event.kind === vscode.TextEditorSelectionChangeKind.Keyboard &&
                     this.wasDocumentEditedRecently(event.textEditor.document)
                 ) {
                     return;
                 }
-                void this.syncReviewViewToEditor(event.textEditor, true);
+                this.scheduleSelectionSync(
+                    event.textEditor,
+                    true,
+                    event.kind === vscode.TextEditorSelectionChangeKind.Keyboard ? 120 : 0,
+                );
             }),
             vscode.workspace.onDidChangeTextDocument((event) => {
                 void this.handleTextDocumentChanged(event);
