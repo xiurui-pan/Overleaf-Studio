@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const http = require('http');
 const fs = require('fs');
 const os = require('os');
@@ -23,6 +24,29 @@ let harness;
 
 function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isTransientOverleafError(error) {
+    const message = error instanceof Error ? error.message : String(error || '');
+    return message.includes('joinLeaveEpoch mismatch') ||
+        message.includes('Connection lost') ||
+        message.includes('Unavailable');
+}
+
+async function retryTransientOverleaf(description, callback, attempts = 3) {
+    let lastError;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+        try {
+            return await callback();
+        } catch (error) {
+            lastError = error;
+            if (!isTransientOverleafError(error) || attempt >= attempts - 1) {
+                throw error;
+            }
+            await sleep(350 + (attempt * 200));
+        }
+    }
+    throw lastError || new Error(`Failed while ${description}`);
 }
 
 async function waitFor(predicate, description, timeoutMs = 30000, intervalMs = 250) {
@@ -529,6 +553,50 @@ function listProjectDocs() {
     return docs
         .filter((doc) => doc.path.endsWith('.tex') || doc.path.endsWith('.bib') || doc.path.endsWith('.cls'))
         .sort((left, right) => left.path.localeCompare(right.path));
+}
+
+function listProjectFilesFromFolder(folder, prefix = '') {
+    const files = [];
+    for (const doc of folder.docs || []) {
+        files.push({
+            path: `${prefix}/${doc.name}`,
+            type: 'doc',
+            readonly: Boolean(doc.readonly),
+        });
+    }
+    for (const file of folder.fileRefs || []) {
+        files.push({
+            path: `${prefix}/${file.name}`,
+            type: 'file',
+            readonly: Boolean(file.readonly),
+        });
+    }
+    for (const child of folder.folders || []) {
+        files.push(...listProjectFilesFromFolder(child, `${prefix}/${child.name}`));
+    }
+    return files;
+}
+
+function listProjectFiles() {
+    const files = [];
+    for (const folder of harness.vfs.root?.rootFolder || []) {
+        files.push(...listProjectFilesFromFolder(folder, ''));
+    }
+    return files.sort((left, right) => left.path.localeCompare(right.path));
+}
+
+async function readRemoteFileMetadata(remotePath) {
+    if (!remotePath) {
+        throw new Error('remotePath is required');
+    }
+    const content = await harness.vfs.openFile(
+        harness.vfs.pathToUri(...remotePath.split('/').filter(Boolean)),
+    );
+    return {
+        remotePath,
+        byteLength: content.byteLength,
+        sha256: crypto.createHash('sha256').update(Buffer.from(content)).digest('hex'),
+    };
 }
 
 function collectCommentRanges(docId) {
@@ -1100,6 +1168,8 @@ async function invokeAction(action, payload = {}) {
             return getMirrorSyncCodeLensSnapshot(payload.remotePath);
         case 'listDocs':
             return { docs: listProjectDocs() };
+        case 'listFiles':
+            return { files: listProjectFiles() };
         case 'treeSnapshot':
             return getTreeSnapshot();
         case 'openDoc': {
@@ -1341,6 +1411,21 @@ async function invokeAction(action, payload = {}) {
                 docs: listProjectDocs(),
             };
         }
+        case 'deleteRemotePath': {
+            const remotePath = payload.remotePath;
+            if (!remotePath) {
+                throw new Error('remotePath is required');
+            }
+            await vscode.workspace.fs.delete(
+                harness.vfs.pathToUri(...remotePath.split('/').filter(Boolean)),
+                { recursive: payload.recursive !== false, useTrash: false },
+            );
+            await sleep(500);
+            return {
+                docs: listProjectDocs(),
+                files: listProjectFiles(),
+            };
+        }
         case 'readRemoteTextFile': {
             const remotePath = payload.remotePath;
             if (!remotePath) {
@@ -1352,6 +1437,9 @@ async function invokeAction(action, payload = {}) {
             return {
                 content: new TextDecoder().decode(content),
             };
+        }
+        case 'readRemoteFileMetadata': {
+            return readRemoteFileMetadata(payload.remotePath);
         }
         case 'refreshProjectMirrorFromOverleaf': {
             await vscode.commands.executeCommand(`${ROOT_NAME}.collaboration.refreshProjectMirrorFromOverleaf`);
@@ -1385,6 +1473,44 @@ async function invokeAction(action, payload = {}) {
                 exportRoot: await getProjectExportRootPath(),
                 summary: preview?.summary,
                 items: preview?.items || [],
+            };
+        }
+        case 'autoSyncPushPlan': {
+            const bridge = getBridgeProvider();
+            if (!bridge) {
+                throw new Error('Codex bridge provider is unavailable');
+            }
+            const prepared = await bridge.prepareProjectSyncPlan({ interactive: false });
+            if (!prepared) {
+                return {
+                    exportRoot: await getProjectExportRootPath(),
+                    prepared: false,
+                };
+            }
+            const pushPlan = await bridge.buildAutoSyncPushPlan(prepared.plan);
+            return {
+                exportRoot: await getProjectExportRootPath(),
+                prepared: true,
+                plan: {
+                    autoUpdates: pushPlan.autoPlan.updates.map((item) => item.remotePath),
+                    autoCreates: pushPlan.autoPlan.creates.map((item) => item.remotePath),
+                    autoRenames: pushPlan.autoPlan.renames.map((item) => ({
+                        fromRemotePath: item.fromRemotePath,
+                        toRemotePath: item.toRemotePath,
+                    })),
+                    autoDeletes: pushPlan.autoPlan.deletes.map((item) => item.remotePath),
+                    blocked: {
+                        creates: pushPlan.blockedPlan.creates.map((item) => item.remotePath),
+                        renames: pushPlan.blockedPlan.renames.map((item) => ({
+                            fromRemotePath: item.fromRemotePath,
+                            toRemotePath: item.toRemotePath,
+                        })),
+                        deletes: pushPlan.blockedPlan.deletes.map((item) => item.remotePath),
+                        conflicts: pushPlan.blockedPlan.conflicts,
+                        unsupported: pushPlan.blockedPlan.unsupported,
+                        stale: pushPlan.blockedPlan.stale,
+                    },
+                },
             };
         }
         case 'approveMirrorSyncTarget': {
@@ -1504,6 +1630,19 @@ async function invokeAction(action, payload = {}) {
                 docs: listProjectDocs(),
             };
         }
+        case 'reviewMirrorIssues': {
+            const provider = getMirrorSyncPanelProvider();
+            if (!provider) {
+                throw new Error('Mirror Sync panel provider is unavailable');
+            }
+            await provider.refresh();
+            await provider.reviewIssues();
+            await sleep(250);
+            return {
+                ...(await getMirrorSyncTreeSnapshot()),
+                exportRoot: await getProjectExportRootPath(),
+            };
+        }
         case 'syncProjectMirrorSelective': {
             await withQuickPickSelection(
                 payload.matchers || [],
@@ -1552,21 +1691,23 @@ async function invokeAction(action, payload = {}) {
             return inspectThreadLocation(payload.threadId);
         }
         case 'openThread': {
-            await vscode.commands.executeCommand(`${ROOT_NAME}.collaboration.openReviewThread`, {
-                threadId: payload.threadId,
+            return retryTransientOverleaf(`opening thread ${payload.threadId}`, async () => {
+                await vscode.commands.executeCommand(`${ROOT_NAME}.collaboration.openReviewThread`, {
+                    threadId: payload.threadId,
+                });
+                const thread = await waitForThread({ threadId: payload.threadId }, payload.timeoutMs || 30000);
+                await waitFor(async () => {
+                    const location = await inspectThreadLocation(payload.threadId);
+                    const selection = getSelectionInfo();
+                    const expectedText = location.location?.text || thread.quotedText;
+                    return selection && selection.selectedText === expectedText ? selection : undefined;
+                }, `editor selection for thread ${payload.threadId}`, payload.timeoutMs || 15000);
+                return {
+                    thread,
+                    location: await inspectThreadLocation(payload.threadId),
+                    selection: getSelectionInfo(),
+                };
             });
-            const thread = await waitForThread({ threadId: payload.threadId }, payload.timeoutMs || 30000);
-            await waitFor(async () => {
-                const location = await inspectThreadLocation(payload.threadId);
-                const selection = getSelectionInfo();
-                const expectedText = location.location?.text || thread.quotedText;
-                return selection && selection.selectedText === expectedText ? selection : undefined;
-            }, `editor selection for thread ${payload.threadId}`, payload.timeoutMs || 15000);
-            return {
-                thread,
-                location: await inspectThreadLocation(payload.threadId),
-                selection: getSelectionInfo(),
-            };
         }
         case 'editInsideThreadQuote': {
             return editInsideThreadQuote(

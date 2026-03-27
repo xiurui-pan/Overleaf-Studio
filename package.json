@@ -479,6 +479,13 @@
         "category": "%extension.displayName%"
       },
       {
+        "command": "overleaf-workshop.collaboration.reviewMirrorIssues",
+        "title": "%commands.collaboration.reviewMirrorIssues.title%",
+        "icon": "$(warning)",
+        "enablement": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
+        "category": "%extension.displayName%"
+      },
+      {
         "command": "overleaf-workshop.collaboration.syncApprovedMirrorChanges",
         "title": "%commands.collaboration.syncApprovedMirrorChanges.title%",
         "icon": "$(check)",
@@ -801,17 +808,17 @@
           "group": "navigation@3"
         },
         {
-          "command": "overleaf-workshop.collaboration.syncApprovedMirrorChanges",
+          "command": "overleaf-workshop.collaboration.copyBridgeMetadataPath",
           "when": "view == overleaf-workshop.mirrorSync",
           "group": "navigation@1"
         },
         {
-          "command": "overleaf-workshop.collaboration.refreshMirrorSyncPanel",
+          "command": "overleaf-workshop.collaboration.configureMirrorSyncMode",
           "when": "view == overleaf-workshop.mirrorSync",
           "group": "navigation@2"
         },
         {
-          "command": "overleaf-workshop.collaboration.showMirrorSyncLog",
+          "command": "overleaf-workshop.collaboration.refreshProjectMirrorFromOverleaf",
           "when": "view == overleaf-workshop.mirrorSync",
           "group": "navigation@3"
         }
@@ -1036,6 +1043,31 @@
           "command": "overleaf-workshop.collaboration.deleteResolvedReviewThread",
           "when": "view == overleaf-workshop.reviewThreads && viewItem == reviewResolvedMessageReadonly",
           "group": "navigation@3"
+        },
+        {
+          "command": "overleaf-workshop.collaboration.reviewMirrorIssues",
+          "when": "view == overleaf-workshop.mirrorSync && (viewItem == mirrorSyncStatus || viewItem == mirrorSyncIssueGroup)",
+          "group": "navigation@1"
+        },
+        {
+          "command": "overleaf-workshop.collaboration.showMirrorSyncLog",
+          "when": "view == overleaf-workshop.mirrorSync && (viewItem == mirrorSyncStatus || viewItem == mirrorSyncActivityGroup)",
+          "group": "navigation@2"
+        },
+        {
+          "command": "overleaf-workshop.collaboration.copyBridgeMetadataPath",
+          "when": "view == overleaf-workshop.mirrorSync && viewItem == mirrorSyncStatus",
+          "group": "navigation@3"
+        },
+        {
+          "command": "overleaf-workshop.collaboration.configureMirrorSyncMode",
+          "when": "view == overleaf-workshop.mirrorSync && viewItem == mirrorSyncStatus",
+          "group": "navigation@4"
+        },
+        {
+          "command": "overleaf-workshop.collaboration.refreshProjectMirrorFromOverleaf",
+          "when": "view == overleaf-workshop.mirrorSync && viewItem == mirrorSyncStatus",
+          "group": "navigation@5"
         },
         {
           "command": "overleaf-workshop.collaboration.openMirrorSyncTarget",

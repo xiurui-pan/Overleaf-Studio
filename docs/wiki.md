@@ -285,7 +285,7 @@ The review view is located in the Explorer sidebar and mirrors Overleaf review t
 - Threads are grouped as `file -> Open / Resolved -> thread -> messages`.
 - The currently active `.tex` file is expanded automatically, while unrelated files stay collapsed.
 - Resolved threads stay under a separate `Resolved` bucket, which is collapsed by default.
-- Quoted ranges are re-located from surrounding context when nearby text shifts, so highlights survive ordinary edits more often and are restored again after reloads.
+- Quoted ranges are re-located from surrounding context and diff-rebased when nearby text shifts, so highlights survive ordinary edits (including many in-quote edits) more often and are restored again after reloads.
 
 The review panel and editor decorations stay linked in both directions:
 
@@ -377,7 +377,7 @@ You can approve changes in three ways:
 - use the view-title **Sync Approved** action after you have approved the target items,
 - open an exported mirror file and use inline CodeLens actions such as **Approve**, **Clear**, and **Diff** right above each pending chunk.
 
-The `Diff` action opens a larger side-by-side preview so you can inspect the exact local-to-Overleaf patch before approving it.
+The `Diff` action opens a larger side-by-side preview so you can inspect the exact local-to-Overleaf patch before approving it. Whole-file uploaded-file creates/replacements stay reviewable too: they surface as file-level targets with a metadata preview (size + hash) instead of pretending to be a text diff.
 
 When a file lands in an issue bucket, the tree context menu also lets you:
 
@@ -399,7 +399,7 @@ The status bar exposes a compact mirror-sync indicator:
 - `Mirror Paused`: Auto Sync hit an error and needs attention.
 
 When the status bar shows `Mirror Review`, clicking it opens **Review Sync** directly. In other states it opens the mirror-sync mode or refresh action that best matches the current state.
-The same status information is also reflected in the **Mirror Sync** explorer together with recent activity so auto-sync behavior is easier to audit. Auto Sync also retries transient write failures and reports recoveries or blocked files in both the activity log and user-facing warnings.
+The same status information is also reflected in the **Mirror Sync** explorer together with recent activity so auto-sync behavior is easier to audit. Auto Sync also retries transient write failures and reports recoveries or blocked files in both the activity log and user-facing warnings. When Auto Sync blocks a change, the warning now offers direct **Review Sync**, **Open Issues**, and **Show Log** actions so you can jump straight into the right recovery flow.
 
 #### Refresh the Mirror Without Re-exporting
 
@@ -428,6 +428,7 @@ The bridge metadata is designed so external tools can find the mirror without ha
 The current protocol supports these request actions:
 
 - `refreshStatus`: ask the extension to rescan mirror state and write back the current sync snapshot.
+- `setApproval`: mark pending file/chunk targets as approved or cleared without opening the picker.
 - `syncApproved`: request a reviewed sync for one or more approved files/chunks.
 - `keepLocal`: resolve an issue by pushing the local side.
 - `keepRemote`: resolve an issue by re-pulling the Overleaf side into the mirror.
@@ -436,8 +437,8 @@ The current protocol supports these request actions:
 
 Text file creation, deletion, rename, and safe text updates are supported by the reviewed sync flow, and safe text/file-structure changes can also flow through Auto Sync.
 
-- Binary rename/move can be mirrored when the old and new files are matched safely.
-- Binary create/overwrite remains intentionally blocked for now and is surfaced as a review/unsupported case instead of being pushed automatically.
+- Reviewed sync supports binary create, overwrite, delete, and safe rename/move as file-level approvals.
+- Auto Sync still blocks binary writes and routes them into the reviewed-sync / issue workflow instead of pushing them automatically.
 
 ### Local Replica (Source Control)
 > [!WARNING]

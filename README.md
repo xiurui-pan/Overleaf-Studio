@@ -37,7 +37,7 @@ The in-repo documentation index is available at [docs/README.md](./docs/README.m
     <img src="https://raw.githubusercontent.com/overleaf-workshop/Overleaf-Workshop/master/docs/assets/demo06-chat.gif" height=400px/>
 
 - Review Panel and Inline Comment Threads
-  > Browse review threads by file, jump between highlighted ranges and thread entries, reply/resolve/reopen threads, and keep resolved discussions grouped separately with context-aware quoted-range re-anchoring.
+  > Browse review threads by file, jump between highlighted ranges and thread entries, reply/resolve/reopen threads, and keep resolved discussions grouped separately with context-aware quoted-range re-anchoring plus diff-based highlight rebasing.
 
 - Export Project and Reviewed Mirror Sync for AI-assisted Workflows
   > Export a raw local mirror of the current Overleaf project, review proposed changes from the dedicated Mirror Sync panel or inline file CodeLens actions, then sync only the approved text changes back to Overleaf or let safe text/file-structure changes auto-sync.
@@ -75,9 +75,10 @@ The Explorer now also includes a dedicated **Mirror Sync** view with:
 - per-file and per-chunk approval,
 - recent mirror activity and issue groups,
 - direct conflict actions such as **Open Mirror Issue**, **Keep Local Version**, and **Keep Overleaf Version**,
+- quick issue/log entry points when Auto Sync blocks a change, including **Open Issues** and **Show Log** from the warning prompt and view menus,
 - direct **Diff** / approve actions from both the tree and inline CodeLens inside exported files.
 
-While browsing sync chunks, a larger live diff preview opens beside the picker so you can inspect the exact change before you approve it. Exported mirrors also write `.overleaf-workshop-bridge.json` into the project mirror plus a shared `bridge.json` under the extension storage so external tools can discover the stable mirror path without hardcoded machine-specific links. The bridge metadata now also points to `bridge-request.json` and `bridge-response.json`, which external tools can use to request status refreshes, reviewed sync, or conflict-resolution actions. Text documents sync at character granularity, review highlights try to re-anchor from surrounding context, and binary policy is explicit: binary renames can be mirrored when matched safely, but binary create/overwrite still stays out of scope.
+While browsing sync chunks, a larger live diff preview opens beside the picker so you can inspect the exact change before you approve it. Whole-file uploaded-file create/replace targets also show a metadata preview with byte size and content hash so non-text changes stay reviewable. Exported mirrors also write `.overleaf-workshop-bridge.json` into the project mirror plus a shared `bridge.json` under the extension storage so external tools can discover the stable mirror path without hardcoded machine-specific links. The bridge metadata now also points to `bridge-request.json` and `bridge-response.json`, which external tools can use to request status refreshes, approval changes, reviewed sync, or conflict-resolution actions. Text documents sync at character granularity, review highlights try to re-anchor from surrounding context, and binary policy is explicit: reviewed sync supports binary create/overwrite/rename when you approve the file-level change, while Auto Sync still blocks binary writes for manual review.
 For more details, see [docs/wiki.md](./docs/wiki.md#review-panel-and-comments) and [docs/wiki.md](./docs/wiki.md#ai-bridge-and-reviewed-mirror-sync).
 
 ### How to Login with Cookies

@@ -63,6 +63,7 @@ export type MirrorSyncPanelSnapshot = {
     files: MirrorSyncPanelFileSnapshot[],
     issueGroups: MirrorSyncIssueGroupSnapshot[],
     activity: MirrorSyncActivityEntry[],
+    approvedTargets: MirrorSyncPanelTarget[],
 };
 
 export interface MirrorSyncPanelHost {
@@ -446,6 +447,96 @@ export class MirrorSyncPanelProvider implements vscode.TreeDataProvider<MirrorSy
         const synced = await this.host.syncMirrorSyncTargets(targets);
         await this.refresh();
         return synced;
+    }
+
+    getApprovedTargets() {
+        return Array.from(this.selectedTargetKeys)
+            .map((key) => this.targetLookup.get(key)?.target)
+            .filter((target): target is MirrorSyncPanelTarget => target !== undefined);
+    }
+
+    async setApprovedTargets(targets: MirrorSyncPanelTarget[], approved: boolean) {
+        for (const target of targets) {
+            const key = targetKey(target);
+            if (approved) {
+                this.selectedTargetKeys.add(key);
+            } else {
+                this.selectedTargetKeys.delete(key);
+            }
+        }
+        this.onDidChangeApprovalEmitter.fire();
+        await this.refresh();
+    }
+
+    private getIssueSnapshots() {
+        return this.snapshot?.issueGroups.flatMap((group) => group.items) || [];
+    }
+
+    async reviewIssues() {
+        const issues = this.getIssueSnapshots();
+        if (issues.length === 0) {
+            vscode.window.showInformationMessage(vscode.l10n.t('There are no mirror issues to review.'));
+            return;
+        }
+
+        const selectedIssue = await vscode.window.showQuickPick(
+            issues.map((issue) => ({
+                label: issue.remotePath,
+                description: issue.kind,
+                detail: issue.reason,
+                issue,
+            })),
+            {
+                title: vscode.l10n.t('Mirror Issues'),
+                placeHolder: vscode.l10n.t('Choose a blocked/conflicted mirror item to inspect.'),
+                ignoreFocusOut: true,
+                matchOnDescription: true,
+                matchOnDetail: true,
+            },
+        );
+        if (!selectedIssue) {
+            return;
+        }
+
+        const issue = selectedIssue.issue;
+        const selectedAction = await vscode.window.showQuickPick(
+            [
+                {
+                    label: vscode.l10n.t('Open Mirror Issue'),
+                    detail: vscode.l10n.t('Open the local-vs-Overleaf diff preview for this issue.'),
+                    action: 'open' as const,
+                },
+                ...(issue.kind !== 'unsupported' ? [
+                    {
+                        label: vscode.l10n.t('Keep Local Version'),
+                        detail: vscode.l10n.t('Push the reviewed local mirror version to Overleaf.'),
+                        action: 'keepLocal' as const,
+                    },
+                    {
+                        label: vscode.l10n.t('Keep Overleaf Version'),
+                        detail: vscode.l10n.t('Restore the Overleaf copy back into the local mirror.'),
+                        action: 'keepRemote' as const,
+                    },
+                ] : []),
+            ],
+            {
+                title: vscode.l10n.t('Review Mirror Issue'),
+                placeHolder: issue.remotePath,
+                ignoreFocusOut: true,
+            },
+        );
+        if (!selectedAction) {
+            return;
+        }
+
+        if (selectedAction.action === 'open') {
+            await this.openIssue(issue);
+        } else if (selectedAction.action === 'keepLocal') {
+            await this.keepLocalIssue(issue);
+        } else {
+            await this.keepRemoteIssue(issue);
+        }
+        await this.refresh();
     }
 
     showOutput() {

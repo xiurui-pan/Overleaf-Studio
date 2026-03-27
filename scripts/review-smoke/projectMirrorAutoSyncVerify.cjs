@@ -64,10 +64,58 @@ function jsQuoted(value) {
 }
 
 function stateContains(state, marker) {
-    return Boolean(
-        (typeof state.bodyText === 'string' && state.bodyText.includes(marker)) ||
-        (typeof state.editorText === 'string' && state.editorText.includes(marker))
-    );
+    if (typeof state.editorText === 'string' && state.editorText.length > 0) {
+        return state.editorText.includes(marker);
+    }
+    return typeof state.bodyText === 'string' && state.bodyText.includes(marker);
+}
+
+function isAutoSyncArtifactName(name) {
+    return name === 'codex-debug-switch.tex' || name.startsWith('codex-auto-');
+}
+
+function isAutoSyncArtifactRemotePath(remotePath) {
+    return remotePath === '/codex-debug-switch.tex' || remotePath.startsWith('/codex-auto-');
+}
+
+function stripAutoSyncMarkers(content) {
+    return content.replace(/^% \[codex-auto-sync [^\r\n]*\r?\n/gm, '');
+}
+
+function summarizeMirrorPathState(snapshot, remotePath) {
+    const file = (snapshot?.files || []).find((entry) => entry.remotePath === remotePath);
+    const issues = (snapshot?.issueGroups || []).flatMap((group) => (
+        (group.items || [])
+            .filter((item) => item.remotePath === remotePath)
+            .map((item) => ({
+                groupId: group.id,
+                kind: item.kind,
+                reason: item.reason,
+            }))
+    ));
+
+    return {
+        fileTargets: (file?.targets || []).map((target) => ({
+            kind: target.target?.kind,
+            preview: typeof target.preview === 'string' ? target.preview.slice(0, 160) : undefined,
+        })),
+        issues,
+    };
+}
+
+function listLocalAutoSyncArtifacts(exportRoot) {
+    if (!exportRoot || !fs.existsSync(exportRoot)) {
+        return [];
+    }
+
+    return fs.readdirSync(exportRoot, { withFileTypes: true })
+        .filter((entry) => isAutoSyncArtifactName(entry.name))
+        .map((entry) => ({
+            name: entry.name,
+            isDirectory: entry.isDirectory(),
+            localPath: path.join(exportRoot, entry.name),
+            remotePath: `/${entry.name}`,
+        }));
 }
 
 function parseSnapshotPath(output) {
@@ -351,6 +399,66 @@ async function waitForHostValue(getter, predicate, description, timeoutMs = 3000
     throw new Error(`Timed out waiting for host state: ${description}\nLast value: ${JSON.stringify(lastValue)}`);
 }
 
+async function cleanupStaleAutoSyncState(exportRoot, cvRemotePath, cvPath) {
+    const localArtifacts = listLocalAutoSyncArtifacts(exportRoot);
+    for (const artifact of localArtifacts) {
+        await invokeHost('deleteRemotePath', {
+            remotePath: artifact.remotePath,
+            recursive: artifact.isDirectory,
+        }).catch(() => undefined);
+        fs.rmSync(artifact.localPath, { recursive: true, force: true });
+    }
+
+    const remoteFiles = (await invokeHost('listFiles')).files || [];
+    const remoteArtifacts = remoteFiles.filter((file) => isAutoSyncArtifactRemotePath(file.path));
+    const remoteArtifactFolders = [...new Set(
+        remoteArtifacts
+            .map((file) => {
+                const segments = file.path.split('/').filter(Boolean);
+                return segments.length > 1 ? `/${segments[0]}` : undefined;
+            })
+            .filter((value) => typeof value === 'string' && isAutoSyncArtifactRemotePath(value))
+    )];
+
+    for (const artifact of remoteArtifacts) {
+        await invokeHost('deleteRemotePath', { remotePath: artifact.path, recursive: false }).catch(() => undefined);
+    }
+    for (const folderPath of remoteArtifactFolders) {
+        await invokeHost('deleteRemotePath', { remotePath: folderPath, recursive: true }).catch(() => undefined);
+    }
+
+    if (localArtifacts.length > 0 || remoteArtifacts.length > 0 || remoteArtifactFolders.length > 0) {
+        await waitForHostValue(
+            () => invokeHost('listFiles'),
+            (result) => !result.files.some((file) => isAutoSyncArtifactRemotePath(file.path)),
+            'stale auto-sync remote artifacts to disappear',
+            60000,
+        );
+        await waitForHostValue(
+            async () => listLocalAutoSyncArtifacts(exportRoot),
+            (result) => Array.isArray(result) && result.length === 0,
+            'stale auto-sync local artifacts to disappear',
+            30000,
+        );
+    }
+
+    const remoteCv = await invokeHost('readRemoteTextFile', { remotePath: cvRemotePath });
+    const cleanedRemoteCvContent = stripAutoSyncMarkers(remoteCv.content || '');
+    if (cleanedRemoteCvContent !== remoteCv.content) {
+        await invokeHost('writeRemoteTextFile', {
+            remotePath: cvRemotePath,
+            content: cleanedRemoteCvContent,
+        });
+    }
+    await invokeHost('refreshProjectMirrorFromOverleaf');
+    await invokeHost('waitForMirrorFile', {
+        remotePath: cvRemotePath,
+        excludes: '% [codex-auto-sync ',
+        timeoutMs: 60000,
+        description: 'clean local CV.tex auto-sync markers',
+    });
+}
+
 function requestJson(pathname, payload) {
     return new Promise((resolve, reject) => {
         const request = http.request(
@@ -491,6 +599,9 @@ async function main() {
     let renameDestFileName;
     let renameDestRemotePath;
     let renameDestPath;
+    let blockedBinaryFileName;
+    let blockedBinaryRemotePath;
+    let blockedBinaryPath;
 
     const cleanup = async () => {
         try {
@@ -513,6 +624,10 @@ async function main() {
             }
             if (renameDestRemotePath) {
                 await invokeHost('deleteRemoteTextFile', { remotePath: renameDestRemotePath }).catch(() => undefined);
+            }
+            if (blockedBinaryPath && fs.existsSync(blockedBinaryPath)) {
+                fs.unlinkSync(blockedBinaryPath);
+                await sleep(1500);
             }
             if (exportRoot && cvPath && originalCvContent !== undefined) {
                 fs.writeFileSync(cvPath, originalCvContent, 'utf8');
@@ -543,6 +658,18 @@ async function main() {
         assertCondition(initialStatus.status && initialStatus.status.mode === 'auto', 'Mirror sync status did not report auto mode');
         assertCondition(initialStatus.status && initialStatus.status.hasProjectMirror, 'Mirror sync status did not report a ready project mirror');
         assertCondition(initialStatus.status && initialStatus.status.state === 'ready', 'Mirror sync status bar did not settle into the ready state');
+        cvPath = path.join(exportRoot, cvFileName);
+        await cleanupStaleAutoSyncState(exportRoot, cvRemotePath, cvPath);
+        await waitForHostValue(
+            () => invokeHost('mirrorSyncStatus'),
+            (result) => result.status &&
+                result.status.mode === 'auto' &&
+                result.status.hasProjectMirror &&
+                result.status.state === 'ready',
+            'auto sync ready after stale-state cleanup',
+            60000,
+        );
+        await sleep(2500);
 
         const stamp = new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14);
         const localMarker = `% [codex-auto-sync 2026-03-26 ${stamp}] local-update`;
@@ -550,7 +677,6 @@ async function main() {
         const localCreateMarker = `% [codex-auto-sync 2026-03-26 ${stamp}] local-create`;
         const remoteCreateMarker = `% [codex-auto-sync 2026-03-26 ${stamp}] remote-create`;
         const renameMarker = `% [codex-auto-sync 2026-03-26 ${stamp}] rename-blocked`;
-        cvPath = path.join(exportRoot, cvFileName);
         originalCvContent = fs.readFileSync(cvPath, 'utf8');
         localCreateFileName = `codex-auto-local-${stamp}.tex`;
         localCreateRemotePath = `/${localCreateFileName}`;
@@ -568,6 +694,40 @@ async function main() {
 
         fs.writeFileSync(cvPath, `${localMarker}\n${originalCvContent}`, 'utf8');
         await sleep(2500);
+
+        const autoSyncObservation = await waitForHostValue(
+            async () => {
+                const [remote, statusResult, panelResult, autoPlanResult] = await Promise.all([
+                    invokeHost('readRemoteTextFile', { remotePath: cvRemotePath }),
+                    invokeHost('mirrorSyncStatus'),
+                    invokeHost('mirrorSyncPanelSnapshot'),
+                    invokeHost('autoSyncPushPlan'),
+                ]);
+                return {
+                    remote,
+                    status: statusResult.status,
+                    panel: summarizeMirrorPathState(panelResult.snapshot, cvRemotePath),
+                    autoPlan: autoPlanResult.plan,
+                };
+            },
+            (result) => (
+                typeof result.remote?.content === 'string' && result.remote.content.includes(localMarker)
+            ) || (
+                result.status && (result.status.state === 'review' || result.status.state === 'error')
+            ) || (
+                Array.isArray(result.panel?.fileTargets) && result.panel.fileTargets.length > 0
+            ) || (
+                Array.isArray(result.panel?.issues) && result.panel.issues.length > 0
+            ) || (
+                Array.isArray(result.autoPlan?.blocked?.unsupported) && result.autoPlan.blocked.unsupported.length > 0
+            ),
+            'auto sync update on Overleaf',
+            60000,
+        );
+        assertCondition(
+            typeof autoSyncObservation.remote?.content === 'string' && autoSyncObservation.remote.content.includes(localMarker),
+            `Overleaf did not receive the auto-synced local CV.tex update. Status: ${JSON.stringify(autoSyncObservation.status)} Panel: ${JSON.stringify(autoSyncObservation.panel)} AutoPlan: ${JSON.stringify(autoSyncObservation.autoPlan)}`,
+        );
 
         let browserState = await waitForBrowserState(
             () => browserFileState(cvFileName, true),
@@ -767,6 +927,17 @@ async function main() {
             Array.isArray(unsafePromptResult.actions) && unsafePromptResult.actions.includes('Review Sync'),
             'Unsafe auto-sync warning did not offer the Review Sync action',
         );
+        assertCondition(
+            Array.isArray(unsafePromptResult.actions) &&
+            unsafePromptResult.actions.includes('Open Issues') &&
+            unsafePromptResult.actions.includes('Show Log'),
+            'Unsafe auto-sync warning did not expose the richer issue/log actions',
+        );
+        assertCondition(
+            typeof unsafePromptResult.warning === 'string' &&
+            unsafePromptResult.warning.includes(unsafeTempFileName),
+            'Unsafe auto-sync warning did not mention the blocked file name',
+        );
 
         const unsafeBrowserState = await waitForBrowserState(
             () => browserFileState(unsafeTempFileName, false),
@@ -775,6 +946,29 @@ async function main() {
             30000,
         );
         assertCondition(!unsafeBrowserState.fileVisible, 'Unsafe auto-sync file should not be pushed to Overleaf automatically');
+
+        blockedBinaryFileName = `codex-auto-binary-${stamp}.png`;
+        blockedBinaryRemotePath = `/${blockedBinaryFileName}`;
+        blockedBinaryPath = path.join(exportRoot, blockedBinaryFileName);
+        fs.writeFileSync(blockedBinaryPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]));
+        await sleep(5000);
+        const blockedBinaryBrowserState = await waitForBrowserState(
+            () => browserFileState(blockedBinaryFileName, false),
+            (state) => !state.fileVisible,
+            'blocked binary auto-sync file remains local only',
+            30000,
+        );
+        assertCondition(!blockedBinaryBrowserState.fileVisible, 'Binary auto-sync file should not be pushed to Overleaf automatically');
+        const blockedBinaryPanel = await invokeHost('mirrorSyncPanelSnapshot');
+        const blockedBinaryFile = (blockedBinaryPanel.snapshot?.files || []).find((file) => file.remotePath === blockedBinaryRemotePath);
+        assertCondition(
+            blockedBinaryFile &&
+            blockedBinaryFile.targets.length === 1 &&
+            blockedBinaryFile.targets[0].target.kind === 'create',
+            'Mirror Sync panel did not keep the blocked binary upload available for reviewed sync',
+        );
+        fs.unlinkSync(blockedBinaryPath);
+        blockedBinaryPath = undefined;
 
         const outputDir = path.join(repoRoot, 'output', 'review-smoke');
         fs.mkdirSync(outputDir, { recursive: true });
@@ -793,6 +987,7 @@ async function main() {
             renameMarker,
             unsafeReviewWarning: unsafePromptResult.warning,
             unsafeReviewAction: unsafePromptResult.actions,
+            blockedBinaryFileName,
             reviewThreadId: baselineThread.threadId,
             reviewQuotedText: baselineThread.quotedText,
             status: 'passed',

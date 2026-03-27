@@ -403,6 +403,9 @@ async function main() {
     let tempFilePath;
     let tempRemotePath;
     let tempFileName;
+    let binaryFilePath;
+    let binaryRemotePath;
+    let binaryFileName;
     let baselineThread;
     let originalCvContent;
 
@@ -410,6 +413,9 @@ async function main() {
         try {
             if (exportRoot && tempFilePath && fs.existsSync(tempFilePath)) {
                 fs.unlinkSync(tempFilePath);
+            }
+            if (exportRoot && binaryFilePath && fs.existsSync(binaryFilePath)) {
+                fs.unlinkSync(binaryFilePath);
             }
             if (exportRoot && originalCvContent !== undefined) {
                 fs.writeFileSync(path.join(exportRoot, 'CV.tex'), originalCvContent, 'utf8');
@@ -593,6 +599,65 @@ async function main() {
         );
         assertCondition(browserState.bodyText.includes(remoteKeepMarker), 'Browser editor did not retain the Overleaf version after Keep Overleaf');
 
+        binaryFileName = `codex-sync-${stamp}.png`;
+        binaryRemotePath = `/${binaryFileName}`;
+        binaryFilePath = path.join(exportRoot, binaryFileName);
+        const binaryV1 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02, 0x03, 0x04]);
+        const binaryV2 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xaa, 0xbb, 0xcc, 0xdd]);
+        fs.writeFileSync(binaryFilePath, binaryV1);
+
+        const binaryCreatePanel = await invokeHost('mirrorSyncPanelSnapshot');
+        const binaryCreateFile = (binaryCreatePanel.snapshot?.files || []).find((file) => file.remotePath === binaryRemotePath);
+        assertCondition(
+            binaryCreateFile &&
+            binaryCreateFile.targets.length === 1 &&
+            binaryCreateFile.targets[0].target.kind === 'create',
+            'Mirror Sync panel did not surface the pending binary upload creation',
+        );
+        await invokeHost('approveMirrorSyncFile', { remotePath: binaryRemotePath });
+        const binaryCreateResult = await invokeHost('syncApprovedMirrorChanges');
+        const remoteBinaryV1 = await invokeHost('readRemoteFileMetadata', { remotePath: binaryRemotePath });
+        assertCondition(
+            remoteBinaryV1.byteLength === binaryV1.length &&
+            remoteBinaryV1.sha256 === require('crypto').createHash('sha256').update(binaryV1).digest('hex'),
+            'Reviewed sync did not create the binary upload with the expected content',
+        );
+        const binaryCreateBrowserState = await waitForBrowserState(
+            () => browserFileState(binaryFileName, false),
+            (state) => state.fileVisible,
+            'binary upload creation in browser',
+            45000,
+        );
+        assertCondition(binaryCreateBrowserState.fileVisible === true, 'Browser file tree did not show the synced binary upload');
+        assertCondition(
+            (binaryCreateResult.snapshot?.activity || []).some((entry) => entry.message.includes(binaryFileName)),
+            'Mirror Sync activity log did not record the binary upload creation',
+        );
+
+        fs.writeFileSync(binaryFilePath, binaryV2);
+        const binaryUpdatePanel = await invokeHost('mirrorSyncPanelSnapshot');
+        const binaryUpdateFile = (binaryUpdatePanel.snapshot?.files || []).find((file) => file.remotePath === binaryRemotePath);
+        assertCondition(
+            binaryUpdateFile &&
+            binaryUpdateFile.targets.some((target) => target.target.kind === 'update') &&
+            binaryUpdateFile.targets.some((target) => (target.preview || '').includes('replace uploaded file')),
+            'Mirror Sync panel did not surface the pending binary upload replacement',
+        );
+        await invokeHost('approveMirrorSyncFile', { remotePath: binaryRemotePath });
+        await invokeHost('syncApprovedMirrorChanges');
+        const remoteBinaryV2 = await invokeHost('readRemoteFileMetadata', { remotePath: binaryRemotePath });
+        assertCondition(
+            remoteBinaryV2.byteLength === binaryV2.length &&
+            remoteBinaryV2.sha256 === require('crypto').createHash('sha256').update(binaryV2).digest('hex'),
+            'Reviewed sync did not replace the binary upload with the updated content',
+        );
+        await waitForBrowserState(
+            () => browserFileState(binaryFileName, false),
+            (state) => state.fileVisible,
+            'binary upload replacement in browser',
+            45000,
+        );
+
         baselineThread = (await invokeHost('baseline')).thread;
         assertCondition(baselineThread && baselineThread.docPath === '/CV.tex', 'Failed to resolve the baseline review thread');
         const cvPath = path.join(exportRoot, 'CV.tex');
@@ -644,10 +709,31 @@ async function main() {
         );
         assertCondition(browserState.fileVisible === false, 'Browser file tree still shows the deleted temporary file');
 
+        fs.unlinkSync(binaryFilePath);
+        const binaryDeletePanel = await invokeHost('mirrorSyncPanelSnapshot');
+        const binaryDeleteFile = (binaryDeletePanel.snapshot?.files || []).find((file) => file.remotePath === binaryRemotePath);
+        assertCondition(
+            binaryDeleteFile &&
+            binaryDeleteFile.targets.length === 1 &&
+            binaryDeleteFile.targets[0].target.kind === 'delete',
+            'Mirror Sync panel did not surface the pending binary upload deletion',
+        );
+        await invokeHost('approveMirrorSyncFile', { remotePath: binaryRemotePath });
+        await invokeHost('syncApprovedMirrorChanges');
+        const binaryDeleteBrowserState = await waitForBrowserState(
+            () => browserFileState(binaryFileName, false),
+            (state) => !state.fileVisible,
+            'binary upload deletion in browser',
+            45000,
+        );
+        assertCondition(binaryDeleteBrowserState.fileVisible === false, 'Browser file tree still shows the deleted binary upload');
+        binaryFilePath = undefined;
+
         const report = {
             projectId,
             exportRoot,
             tempFile: tempRemotePath,
+            binaryFile: binaryRemotePath,
             updatedMarker,
             reviewThreadId: baselineThread.threadId,
             reviewQuotedText: baselineThread.quotedText,

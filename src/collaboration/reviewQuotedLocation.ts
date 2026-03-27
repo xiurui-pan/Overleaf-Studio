@@ -10,6 +10,9 @@ export type QuotedContext = {
     afterContext?: string,
 };
 
+type DiffTuple = [number, string];
+type OffsetBias = 'left' | 'right';
+
 function clampOffset(documentText: string, preferredOffset: number) {
     return Math.max(0, Math.min(preferredOffset, documentText.length));
 }
@@ -216,5 +219,73 @@ export function findApproximateQuotedLocation(
     return {
         offset: bestOffset,
         length: bestLength,
+    };
+}
+
+function insertedLengthAfterDiffIndex(diffs: DiffTuple[], index: number) {
+    let inserted = 0;
+    for (let lookahead = index + 1; lookahead < diffs.length; lookahead += 1) {
+        if (diffs[lookahead][0] !== 1) {
+            break;
+        }
+        inserted += diffs[lookahead][1].length;
+    }
+    return inserted;
+}
+
+function mapOffsetThroughDiff(diffs: DiffTuple[], offset: number, bias: OffsetBias) {
+    let oldCursor = 0;
+    let newCursor = 0;
+
+    for (let index = 0; index < diffs.length; index += 1) {
+        const [operation, text] = diffs[index];
+        const length = text.length;
+
+        if (operation === 0) {
+            if (offset <= oldCursor + length) {
+                return newCursor + Math.max(0, offset - oldCursor);
+            }
+            oldCursor += length;
+            newCursor += length;
+            continue;
+        }
+
+        if (operation === -1) {
+            const deletedEnd = oldCursor + length;
+            if (offset <= deletedEnd) {
+                return bias === 'right' ? newCursor + insertedLengthAfterDiffIndex(diffs, index) : newCursor;
+            }
+            oldCursor = deletedEnd;
+            continue;
+        }
+
+        if (offset === oldCursor && bias === 'right') {
+            newCursor += length;
+            continue;
+        }
+        newCursor += length;
+    }
+
+    return newCursor;
+}
+
+export function rebaseQuotedLocationThroughDiff(
+    previousText: string,
+    nextText: string,
+    offset: number,
+    length: number,
+): ApproximateQuotedLocation | undefined {
+    const safeOffset = clampOffset(previousText, offset);
+    const safeLength = Math.max(0, Math.min(length, previousText.length - safeOffset));
+    const matcher = new diff_match_patch();
+    const diffs = matcher.diff_main(previousText, nextText, false) as DiffTuple[];
+
+    const nextStart = clampOffset(nextText, mapOffsetThroughDiff(diffs, safeOffset, 'left'));
+    const nextEnd = clampOffset(nextText, mapOffsetThroughDiff(diffs, safeOffset + safeLength, 'right'));
+    const normalizedEnd = Math.max(nextStart, nextEnd);
+
+    return {
+        offset: nextStart,
+        length: normalizedEnd - nextStart,
     };
 }

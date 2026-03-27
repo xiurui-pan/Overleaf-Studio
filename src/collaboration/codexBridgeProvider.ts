@@ -18,7 +18,7 @@ import {
     MirrorSyncCodeLensEntry,
     MirrorSyncCodeLensProvider,
 } from './mirrorSyncCodeLensProvider';
-import { buildQuotedContext, findApproximateQuotedLocation } from './reviewQuotedLocation';
+import { buildQuotedContext, findApproximateQuotedLocation, rebaseQuotedLocationThroughDiff } from './reviewQuotedLocation';
 
 type ActiveTarget = {
     editor: vscode.TextEditor,
@@ -94,12 +94,14 @@ type SyncTextBlock = {
 };
 
 type ProjectSyncUpdate = LocalMirrorFile & {
+    entityType: 'doc' | 'file',
     hash: string,
     baseContent: Uint8Array,
     blocks?: SyncTextBlock[],
 };
 
 type ProjectSyncCreate = LocalMirrorFile & {
+    entityType: 'doc' | 'file',
     hash: string,
 };
 
@@ -114,7 +116,7 @@ type SyncQuickPickTarget =
     | {
         kind: 'update',
         remotePath: string,
-        blockId: string,
+        blockId?: string,
     }
     | {
         kind: 'create',
@@ -229,6 +231,7 @@ type BridgeMetadata = {
         renameExistingBinary: boolean,
         createBinary: boolean,
         overwriteBinary: boolean,
+        autoSyncBinary: boolean,
     },
     snapshotDirectories: {
         files: string,
@@ -240,6 +243,7 @@ type BridgeMetadata = {
 type ReviewAnchorSnapshot = {
     remotePath: string,
     offset: number,
+    length: number,
     quotedText: string,
     beforeContext: string,
     afterContext: string,
@@ -265,6 +269,13 @@ type BridgeRequest =
         id: string,
         action: 'keepRemote',
         remotePath: string,
+    }
+    | {
+        id: string,
+        action: 'setApproval',
+        approved: boolean,
+        targets?: MirrorSyncPanelTarget[],
+        remotePaths?: string[],
     };
 
 type BridgeResponse = {
@@ -322,6 +333,8 @@ export class CodexBridgeProvider {
     private mirrorSyncRefreshTask?: Promise<void>;
     private suppressMirrorSyncConfigEvents = 0;
     private localAutoSyncTask?: NodeJS.Timeout;
+    private localMirrorPollTask?: NodeJS.Timeout;
+    private localMirrorFingerprint?: string;
     private remoteAutoSyncTask?: NodeJS.Timeout;
     private autoSyncQueueRunning = false;
     private pendingAutoPush = false;
@@ -381,6 +394,7 @@ export class CodexBridgeProvider {
     dispose() {
         this.clearAutoSyncRuntime();
         this.localAutoSyncTask && clearTimeout(this.localAutoSyncTask);
+        this.localMirrorPollTask && clearInterval(this.localMirrorPollTask);
         this.remoteAutoSyncTask && clearTimeout(this.remoteAutoSyncTask);
         this.deferredLocalAutoPushTask && clearTimeout(this.deferredLocalAutoPushTask);
         this.bridgeRequestPollTask && clearInterval(this.bridgeRequestPollTask);
@@ -528,11 +542,19 @@ export class CodexBridgeProvider {
         const targets: MirrorSyncPanelTarget[] = [];
         const update = plan.updates.find((item) => item.remotePath === remotePath);
         if (update) {
-            targets.push(...this.buildTextSyncBlocks(update).map((block) => ({
-                kind: 'update' as const,
-                remotePath,
-                blockId: block.id,
-            })));
+            const blocks = update.isText ? this.buildTextSyncBlocks(update) : [];
+            if (blocks.length > 0) {
+                targets.push(...blocks.map((block) => ({
+                    kind: 'update' as const,
+                    remotePath,
+                    blockId: block.id,
+                })));
+            } else {
+                targets.push({
+                    kind: 'update',
+                    remotePath,
+                });
+            }
         }
         if (plan.creates.some((item) => item.remotePath === remotePath)) {
             targets.push({
@@ -557,7 +579,9 @@ export class CodexBridgeProvider {
         return targets;
     }
 
-    private async resolveBridgeSyncTargets(request: Extract<BridgeRequest, {action: 'syncApproved'}>) {
+    private async resolveBridgeTargets(
+        request: Pick<Extract<BridgeRequest, {action: 'syncApproved'}>, 'targets' | 'remotePaths'>,
+    ) {
         const prepared = await this.prepareProjectSyncPlan({interactive: false});
         if (!prepared) {
             return [];
@@ -573,6 +597,17 @@ export class CodexBridgeProvider {
             .concat(prepared.plan.renames.map((item) => item.toRemotePath))
             .concat(prepared.plan.deletes.map((item) => item.remotePath));
         return remotePaths.flatMap((remotePath) => this.collectTargetsForRemotePath(prepared.plan, remotePath));
+    }
+
+    private async resolveBridgeSyncTargets(request: Extract<BridgeRequest, {action: 'syncApproved'}>) {
+        if (request.targets?.length || request.remotePaths?.length) {
+            return this.resolveBridgeTargets(request);
+        }
+        return this.mirrorSyncPanel.getApprovedTargets();
+    }
+
+    private async resolveBridgeApprovalTargets(request: Extract<BridgeRequest, {action: 'setApproval'}>) {
+        return this.resolveBridgeTargets(request);
     }
 
     private async processBridgeRequestFile() {
@@ -596,7 +631,12 @@ export class CodexBridgeProvider {
             }
             this.lastProcessedBridgeRequestId = parsed.id;
 
-            let response: BridgeResponse;
+            let response: BridgeResponse = {
+                id: parsed.id,
+                ok: false,
+                message: vscode.l10n.t('Unsupported bridge request.'),
+                snapshot: await this.loadMirrorSyncPanelSnapshot().catch(() => undefined),
+            };
             try {
                 switch (parsed.action) {
                     case 'refreshStatus': {
@@ -661,6 +701,29 @@ export class CodexBridgeProvider {
                         };
                         break;
                     }
+                    case 'setApproval': {
+                        const targets = await this.resolveBridgeApprovalTargets(parsed);
+                        if (targets.length === 0) {
+                            response = {
+                                id: parsed.id,
+                                ok: false,
+                                message: vscode.l10n.t('No mirror targets matched the approval request.'),
+                                snapshot: await this.loadMirrorSyncPanelSnapshot(),
+                            };
+                            break;
+                        }
+
+                        await this.mirrorSyncPanel.setApprovedTargets(targets, parsed.approved);
+                        response = {
+                            id: parsed.id,
+                            ok: true,
+                            message: parsed.approved ?
+                                vscode.l10n.t('Requested mirror targets approved.') :
+                                vscode.l10n.t('Requested mirror targets unapproved.'),
+                            snapshot: await this.loadMirrorSyncPanelSnapshot(),
+                        };
+                        break;
+                    }
                 }
             } catch (error) {
                 response = {
@@ -700,8 +763,9 @@ export class CodexBridgeProvider {
             bridgeResponsePath: vscode.Uri.joinPath(bridgeRoot, 'bridge-response.json').fsPath,
             binaryPolicy: {
                 renameExistingBinary: true,
-                createBinary: false,
-                overwriteBinary: false,
+                createBinary: true,
+                overwriteBinary: true,
+                autoSyncBinary: false,
             },
             snapshotDirectories: {
                 files: vscode.Uri.joinPath(bridgeRoot, 'files').fsPath,
@@ -923,9 +987,12 @@ export class CodexBridgeProvider {
 
     private clearAutoSyncRuntime() {
         this.localAutoSyncTask && clearTimeout(this.localAutoSyncTask);
+        this.localMirrorPollTask && clearInterval(this.localMirrorPollTask);
         this.remoteAutoSyncTask && clearTimeout(this.remoteAutoSyncTask);
         this.deferredLocalAutoPushTask && clearTimeout(this.deferredLocalAutoPushTask);
         this.localAutoSyncTask = undefined;
+        this.localMirrorPollTask = undefined;
+        this.localMirrorFingerprint = undefined;
         this.remoteAutoSyncTask = undefined;
         this.deferredLocalAutoPushTask = undefined;
         this.deferredLocalAutoPushPending = false;
@@ -989,11 +1056,19 @@ export class CodexBridgeProvider {
         }
 
         const reviewAction = vscode.l10n.t('Review Sync');
-        void vscode.window.showWarningMessage(message, reviewAction).then((selection) => {
-            if (selection !== reviewAction) {
-                return;
+        const issuesAction = vscode.l10n.t('Open Issues');
+        const logAction = vscode.l10n.t('Show Log');
+        void vscode.window.showWarningMessage(message, reviewAction, issuesAction, logAction).then((selection) => {
+            if (selection === reviewAction) {
+                return vscode.commands.executeCommand(`${ROOT_NAME}.collaboration.reviewProjectMirrorSync`);
             }
-            return vscode.commands.executeCommand(`${ROOT_NAME}.collaboration.reviewProjectMirrorSync`);
+            if (selection === issuesAction) {
+                return vscode.commands.executeCommand(`${ROOT_NAME}.collaboration.reviewMirrorIssues`);
+            }
+            if (selection === logAction) {
+                return vscode.commands.executeCommand(`${ROOT_NAME}.collaboration.showMirrorSyncLog`);
+            }
+            return undefined;
         });
     }
 
@@ -1013,18 +1088,30 @@ export class CodexBridgeProvider {
 
     private getSyncManifestMessage(plan: Pick<ProjectSyncPlan, 'conflicts' | 'unsupported' | 'stale'>) {
         const issueParts = [
-            plan.conflicts.length ? vscode.l10n.t('{count} conflict(s)', {count: plan.conflicts.length}) : '',
-            plan.unsupported.length ? vscode.l10n.t('{count} unsupported change(s)', {count: plan.unsupported.length}) : '',
-            plan.stale.length ? vscode.l10n.t('{count} stale mirror file(s)', {count: plan.stale.length}) : '',
+            plan.conflicts.length ? vscode.l10n.t('conflicts: {items}', {
+                items: this.formatIssuePreview(plan.conflicts),
+            }) : '',
+            plan.unsupported.length ? vscode.l10n.t('unsupported: {items}', {
+                items: this.formatIssuePreview(plan.unsupported),
+            }) : '',
+            plan.stale.length ? vscode.l10n.t('stale mirror: {items}', {
+                items: this.formatIssuePreview(plan.stale),
+            }) : '',
         ].filter(Boolean);
         return issueParts.length > 0 ? issueParts.join(', ') : undefined;
     }
 
     private getAutoSyncBlockedMessage(plan: Pick<ProjectSyncPlan, 'creates' | 'renames' | 'deletes' | 'conflicts' | 'unsupported' | 'stale'>) {
         const blockedParts = [
-            plan.creates.length ? vscode.l10n.t('{count} new file(s)', {count: plan.creates.length}) : '',
-            plan.renames.length ? vscode.l10n.t('{count} rename/move(s)', {count: plan.renames.length}) : '',
-            plan.deletes.length ? vscode.l10n.t('{count} delete(s)', {count: plan.deletes.length}) : '',
+            plan.creates.length ? vscode.l10n.t('new file(s): {items}', {
+                items: plan.creates.slice(0, 3).map((item) => path.posix.basename(item.remotePath)).join(', '),
+            }) : '',
+            plan.renames.length ? vscode.l10n.t('rename/move(s): {items}', {
+                items: plan.renames.slice(0, 3).map((item) => path.posix.basename(item.toRemotePath)).join(', '),
+            }) : '',
+            plan.deletes.length ? vscode.l10n.t('delete(s): {items}', {
+                items: plan.deletes.slice(0, 3).map((item) => path.posix.basename(item.remotePath)).join(', '),
+            }) : '',
             this.getSyncManifestMessage(plan),
         ].filter(Boolean);
         return blockedParts.length > 0 ? blockedParts.join(', ') : undefined;
@@ -1063,7 +1150,7 @@ export class CodexBridgeProvider {
         updates: ProjectSyncUpdate[],
         reviewData?: Awaited<ReturnType<VirtualFileSystem['getAllDocumentReviews']>>,
     ) {
-        if (!reviewData || updates.length === 0) {
+        if (updates.length === 0) {
             return {
                 safeUpdates: updates,
                 issues: [] as SyncIssue[],
@@ -1073,6 +1160,19 @@ export class CodexBridgeProvider {
         const safeUpdates: ProjectSyncUpdate[] = [];
         const issues: SyncIssue[] = [];
         for (const update of updates) {
+            if (update.entityType !== 'doc' || !update.isText) {
+                issues.push({
+                    remotePath: update.remotePath,
+                    reason: vscode.l10n.t('Uploaded files still require reviewed sync before they can overwrite Overleaf.'),
+                });
+                continue;
+            }
+
+            if (!reviewData) {
+                safeUpdates.push(update);
+                continue;
+            }
+
             let docId: string | undefined;
             try {
                 const resolved = await this.vfs._resolveUri(this.remotePathToUri(update.remotePath));
@@ -1099,26 +1199,69 @@ export class CodexBridgeProvider {
                 const anchor: ReviewAnchorSnapshot = {
                     remotePath: update.remotePath,
                     offset: baseLocation.offset,
+                    length: baseLocation.length,
                     quotedText: baseText.slice(baseLocation.offset, baseLocation.offset + baseLocation.length),
                     beforeContext: buildQuotedContext(baseText, baseLocation.offset, baseLocation.length).beforeContext || '',
                     afterContext: buildQuotedContext(baseText, baseLocation.offset, baseLocation.length).afterContext || '',
                 };
-                const rebased = findApproximateQuotedLocation(
+                const rebased = rebaseQuotedLocationThroughDiff(baseText, localText, anchor.offset, anchor.length);
+                if (!rebased) {
+                    return true;
+                }
+                if (!anchor.quotedText || anchor.length === 0) {
+                    const contextualPoint = findApproximateQuotedLocation(
+                        localText,
+                        '',
+                        rebased.offset,
+                        {
+                            beforeContext: anchor.beforeContext,
+                            afterContext: anchor.afterContext,
+                        },
+                    );
+                    if (!contextualPoint) {
+                        return true;
+                    }
+                    return Math.abs(contextualPoint.offset - rebased.offset) > 32;
+                }
+                if (rebased.length <= 0) {
+                    return true;
+                }
+
+                const rebasedText = localText.slice(rebased.offset, rebased.offset + rebased.length);
+                if (!rebasedText) {
+                    return true;
+                }
+                if (rebasedText === anchor.quotedText) {
+                    return false;
+                }
+
+                const rebasedContext = buildQuotedContext(localText, rebased.offset, rebased.length);
+                const confirmed = findApproximateQuotedLocation(
+                    localText,
+                    rebasedText,
+                    rebased.offset,
+                    rebasedContext,
+                );
+                if (confirmed) {
+                    return false;
+                }
+
+                const contextualFallback = findApproximateQuotedLocation(
                     localText,
                     anchor.quotedText,
-                    anchor.offset,
+                    rebased.offset,
                     {
                         beforeContext: anchor.beforeContext,
                         afterContext: anchor.afterContext,
                     },
                 );
-                return !rebased;
+                return !contextualFallback;
             });
 
             if (unsafeAnchor) {
                 issues.push({
                     remotePath: update.remotePath,
-                    reason: vscode.l10n.t('A review highlight near "{preview}" may drift after this auto sync edit.', {
+                    reason: vscode.l10n.t('A review highlight near "{preview}" still needs manual review before Auto Sync can move it safely.', {
                         preview: unsafeAnchor.op.c.replace(/\s+/g, ' ').trim().slice(0, 36) || this.remotePathToRelativePath(update.remotePath),
                     }),
                 });
@@ -1136,15 +1279,18 @@ export class CodexBridgeProvider {
         const reviewProtectedDeletes = await this.getReviewProtectedDeletes(plan.deletes);
         const {safeUpdates, issues: anchorIssues} = await this.getUnsafeReviewAnchorUpdates(plan.updates, reviewData);
         const blockedDeletePaths = new Set(reviewProtectedDeletes.map((deletion) => deletion.remotePath));
+        const autoCreates = plan.creates.filter((create) => create.entityType === 'doc' && create.isText);
+        const blockedCreates = plan.creates.filter((create) => create.entityType !== 'doc' || !create.isText);
 
         return {
             autoPlan: {
                 ...plan,
                 updates: safeUpdates,
+                creates: autoCreates,
                 deletes: plan.deletes.filter((deletion) => !blockedDeletePaths.has(deletion.remotePath)),
             },
             blockedPlan: {
-                creates: [],
+                creates: blockedCreates,
                 renames: [],
                 deletes: reviewProtectedDeletes,
                 conflicts: plan.conflicts,
@@ -1246,11 +1392,9 @@ export class CodexBridgeProvider {
         }
         const exportRoot = ensured.rootUri;
         this.logAutoSyncDebug(`enableAutoSync: watching ${exportRoot.fsPath}`);
-        const localWatcher = fs.watch(exportRoot.fsPath, {recursive: true}, (_eventType, changedPath) => {
-            const rawChangedPath = changedPath as string | Buffer | undefined;
-            const nextPath = typeof rawChangedPath === 'string' ? rawChangedPath :
-                Buffer.isBuffer(rawChangedPath) ? rawChangedPath.toString() : '';
-            if (nextPath && this.isIgnoredMirrorMetadataPath(path.basename(nextPath))) {
+        const scheduleLocalPush = (uri?: vscode.Uri) => {
+            const candidatePath = uri ? path.basename(uri.fsPath || uri.path) : '';
+            if (candidatePath && this.isIgnoredMirrorMetadataPath(candidatePath)) {
                 return;
             }
             if (this.areLocalMirrorEventsMuted()) {
@@ -1258,7 +1402,16 @@ export class CodexBridgeProvider {
                 return;
             }
             this.scheduleAutoPush();
+        };
+        const localWatcher = fs.watch(exportRoot.fsPath, {recursive: true}, (_eventType, changedPath) => {
+            const rawChangedPath = changedPath as string | Buffer | undefined;
+            const nextPath = typeof rawChangedPath === 'string' ? rawChangedPath :
+                Buffer.isBuffer(rawChangedPath) ? rawChangedPath.toString() : '';
+            scheduleLocalPush(nextPath ? vscode.Uri.file(path.join(exportRoot.fsPath, nextPath)) : undefined);
         });
+        const localFileWatcher = vscode.workspace.createFileSystemWatcher(
+            new vscode.RelativePattern(exportRoot, '**'),
+        );
         const remoteWatcher = vscode.workspace.createFileSystemWatcher(
             new vscode.RelativePattern(this.vfs.origin, '**'),
         );
@@ -1270,6 +1423,10 @@ export class CodexBridgeProvider {
         };
         this.autoSyncDisposables.push(
             new vscode.Disposable(() => localWatcher.close()),
+            localFileWatcher,
+            localFileWatcher.onDidChange((uri) => scheduleLocalPush(uri)),
+            localFileWatcher.onDidCreate((uri) => scheduleLocalPush(uri)),
+            localFileWatcher.onDidDelete((uri) => scheduleLocalPush(uri)),
             remoteWatcher,
             remoteWatcher.onDidChange((uri) => scheduleRemoteRefresh(uri)),
             remoteWatcher.onDidCreate((uri) => scheduleRemoteRefresh(uri)),
@@ -1281,7 +1438,59 @@ export class CodexBridgeProvider {
         this.pendingAutoPush = true;
         this.logAutoSyncDebug('enableAutoSync: processing initial queue');
         await this.processAutoSyncQueue();
+        this.localMirrorFingerprint = this.captureLocalMirrorFingerprint(exportRoot.fsPath);
+        this.localMirrorPollTask = setInterval(() => {
+            try {
+                const nextFingerprint = this.captureLocalMirrorFingerprint(exportRoot.fsPath);
+                if (nextFingerprint === this.localMirrorFingerprint) {
+                    return;
+                }
+                this.localMirrorFingerprint = nextFingerprint;
+                scheduleLocalPush();
+            } catch {
+                // Ignore transient local filesystem errors while the mirror changes.
+            }
+        }, 1500);
         this.logAutoSyncDebug('enableAutoSync: initial queue finished');
+    }
+
+    private captureLocalMirrorFingerprint(rootPath: string) {
+        if (!fs.existsSync(rootPath)) {
+            return '';
+        }
+
+        const entries: string[] = [];
+        const queue: string[] = [rootPath];
+        while (queue.length > 0) {
+            const nextPath = queue.shift()!;
+            for (const entry of fs.readdirSync(nextPath, {withFileTypes: true})) {
+                const fullPath = path.join(nextPath, entry.name);
+                const relativePath = path.relative(rootPath, fullPath);
+                if (!relativePath) {
+                    continue;
+                }
+                if (
+                    relativePath === OUTPUT_FOLDER_NAME ||
+                    relativePath.startsWith(`${OUTPUT_FOLDER_NAME}${path.sep}`) ||
+                    this.isIgnoredMirrorMetadataPath(relativePath) ||
+                    this.isIgnoredMirrorMetadataPath(entry.name)
+                ) {
+                    continue;
+                }
+                if (entry.isDirectory()) {
+                    entries.push(`d:${relativePath}`);
+                    queue.push(fullPath);
+                    continue;
+                }
+                if (!entry.isFile()) {
+                    continue;
+                }
+                const stat = fs.statSync(fullPath);
+                entries.push(`f:${relativePath}:${stat.size}:${Math.trunc(stat.mtimeMs)}`);
+            }
+        }
+        entries.sort();
+        return entries.join('|');
     }
 
     private isIgnoredRemoteAutoSyncUri(uri: vscode.Uri) {
@@ -1994,6 +2203,23 @@ export class CodexBridgeProvider {
         }
     }
 
+    private async createUploadedFile(remotePath: string, content: Uint8Array) {
+        const uri = this.remotePathToUri(remotePath);
+        await this.ensureRemoteDirectory(remotePath);
+        await this.vfs.writeFile(uri, content, true, false);
+    }
+
+    private async replaceUploadedFile(remotePath: string, content: Uint8Array) {
+        const uri = this.remotePathToUri(remotePath);
+        await this.ensureRemoteDirectory(remotePath);
+        try {
+            await vscode.workspace.fs.delete(uri, {recursive: false, useTrash: false});
+        } catch {
+            // The remote file may already be gone; a fresh upload is still fine.
+        }
+        await this.vfs.writeFile(uri, content, true, false);
+    }
+
     private async writeMirrorFile(exportRoot: vscode.Uri, remotePath: string, content: Uint8Array) {
         const remoteSegments = remotePath.split('/').filter(Boolean);
         const parentUri = remoteSegments.length > 1 ?
@@ -2653,6 +2879,100 @@ export class CodexBridgeProvider {
         ].join('\n');
     }
 
+    private formatByteSize(bytes: number) {
+        if (bytes < 1024) {
+            return vscode.l10n.t('{count} B', {count: bytes});
+        }
+        if (bytes < 1024 * 1024) {
+            return vscode.l10n.t('{count} KB', {count: (bytes / 1024).toFixed(1)});
+        }
+        return vscode.l10n.t('{count} MB', {count: (bytes / (1024 * 1024)).toFixed(1)});
+    }
+
+    private describeBinarySyncContent(content: Uint8Array, entityType: 'doc' | 'file') {
+        return vscode.l10n.t('{size}, sha256 {hash}', {
+            size: this.formatByteSize(content.byteLength),
+            hash: this.hashContent(content, entityType).slice(0, 12),
+        });
+    }
+
+    private buildWholeFileUpdateLabel(update: ProjectSyncUpdate) {
+        if (update.entityType === 'file') {
+            return vscode.l10n.t('Replace uploaded file');
+        }
+        return vscode.l10n.t('Replace file');
+    }
+
+    private buildWholeFileUpdateDetail(update: ProjectSyncUpdate) {
+        if (update.isText) {
+            return [
+                this.buildQuickPickPreviewSummary(this.decodeText(update.baseContent), '-', '(empty file)'),
+                this.buildQuickPickPreviewSummary(this.decodeText(update.content), '+', '(empty file)'),
+                vscode.l10n.t('Live preview opens beside the picker.'),
+            ].join('\n');
+        }
+
+        return [
+            vscode.l10n.t('Current: {summary}', {
+                summary: this.describeBinarySyncContent(update.baseContent, update.entityType),
+            }),
+            vscode.l10n.t('Local mirror: {summary}', {
+                summary: this.describeBinarySyncContent(update.content, update.entityType),
+            }),
+            vscode.l10n.t('Live preview opens beside the picker.'),
+        ].join('\n');
+    }
+
+    private buildWholeFileUpdatePreview(update: ProjectSyncUpdate) {
+        if (update.isText) {
+            return [
+                '@@ replace file @@',
+                this.buildQuickPickPreviewSummary(this.decodeText(update.baseContent), '-', '(empty file)'),
+                this.buildQuickPickPreviewSummary(this.decodeText(update.content), '+', '(empty file)'),
+            ].join('\n');
+        }
+
+        return [
+            '@@ replace uploaded file @@',
+            `- ${this.describeBinarySyncContent(update.baseContent, update.entityType)}`,
+            `+ ${this.describeBinarySyncContent(update.content, update.entityType)}`,
+        ].join('\n');
+    }
+
+    private buildCreateTargetDetail(create: ProjectSyncCreate) {
+        if (create.isText) {
+            return [
+                this.buildQuickPickPreviewSummary(this.decodeText(create.content), '+', '(empty file)'),
+                vscode.l10n.t('Live preview opens beside the picker.'),
+            ].join('\n');
+        }
+
+        return [
+            vscode.l10n.t('New upload: {summary}', {
+                summary: this.describeBinarySyncContent(create.content, create.entityType),
+            }),
+            vscode.l10n.t('Live preview opens beside the picker.'),
+        ].join('\n');
+    }
+
+    private buildCreateTargetPreview(create: ProjectSyncCreate) {
+        if (create.isText) {
+            return this.buildCreatePreview(create.content);
+        }
+
+        return [
+            '@@ new uploaded file @@',
+            `+ ${this.describeBinarySyncContent(create.content, create.entityType)}`,
+        ].join('\n');
+    }
+
+    private countSelectableTargets(plan: ProjectSyncPlan) {
+        return plan.updates.reduce((count, update) => {
+            const blockCount = update.isText ? this.buildTextSyncBlocks(update).length : 0;
+            return count + Math.max(blockCount, 1);
+        }, 0) + plan.creates.length + plan.renames.length + plan.deletes.length;
+    }
+
     private buildDeletePreview(remotePath: string) {
         return [
             '@@ delete file @@',
@@ -2710,30 +3030,41 @@ export class CodexBridgeProvider {
         const items: SyncQuickPickItem[] = [];
 
         for (const update of plan.updates) {
-            const blocks = this.buildTextSyncBlocks(update);
-            if (blocks.length === 0) {
-                continue;
-            }
-
             items.push({
                 label: this.remotePathToRelativePath(update.remotePath),
                 kind: vscode.QuickPickItemKind.Separator,
             });
 
-            for (const block of blocks) {
-                items.push({
-                    label: this.buildSyncBlockLabel(block),
-                    description: update.remotePath,
-                    detail: this.buildSyncBlockQuickPickDetail(block),
-                    picked: pickAllByDefault,
-                    alwaysShow: true,
-                    target: {
-                        kind: 'update',
-                        remotePath: update.remotePath,
-                        blockId: block.id,
-                    },
-                });
+            const blocks = update.isText ? this.buildTextSyncBlocks(update) : [];
+            if (blocks.length > 0) {
+                for (const block of blocks) {
+                    items.push({
+                        label: this.buildSyncBlockLabel(block),
+                        description: update.remotePath,
+                        detail: this.buildSyncBlockQuickPickDetail(block),
+                        picked: pickAllByDefault,
+                        alwaysShow: true,
+                        target: {
+                            kind: 'update',
+                            remotePath: update.remotePath,
+                            blockId: block.id,
+                        },
+                    });
+                }
+                continue;
             }
+
+            items.push({
+                label: this.buildWholeFileUpdateLabel(update),
+                description: update.remotePath,
+                detail: this.buildWholeFileUpdateDetail(update),
+                picked: pickAllByDefault,
+                alwaysShow: true,
+                target: {
+                    kind: 'update',
+                    remotePath: update.remotePath,
+                },
+            });
         }
 
         if (plan.creates.length > 0) {
@@ -2743,14 +3074,15 @@ export class CodexBridgeProvider {
             });
             for (const create of plan.creates) {
                 items.push({
-                    label: vscode.l10n.t('Create {fileName}', {
-                        fileName: this.remotePathToRelativePath(create.remotePath),
-                    }),
+                    label: create.entityType === 'file' ?
+                        vscode.l10n.t('Create upload {fileName}', {
+                            fileName: this.remotePathToRelativePath(create.remotePath),
+                        }) :
+                        vscode.l10n.t('Create {fileName}', {
+                            fileName: this.remotePathToRelativePath(create.remotePath),
+                        }),
                     description: create.remotePath,
-                    detail: [
-                        this.buildQuickPickPreviewSummary(this.decodeText(create.content), '+', '(empty file)'),
-                        vscode.l10n.t('Live preview opens beside the picker.'),
-                    ].join('\n'),
+                    detail: this.buildCreateTargetDetail(create),
                     picked: pickAllByDefault,
                     alwaysShow: true,
                     target: {
@@ -2855,8 +3187,41 @@ export class CodexBridgeProvider {
     private buildSyncPreviewDocument(plan: ProjectSyncPlan, target: SyncQuickPickTarget) {
         if (target.kind === 'update') {
             const update = plan.updates.find((item) => item.remotePath === target.remotePath);
-            const block = update && this.buildTextSyncBlocks(update).find((item) => item.id === target.blockId);
-            if (!update || !block) {
+            if (!update) {
+                return undefined;
+            }
+
+            if (!target.blockId) {
+                const beforeContent = update.isText ?
+                    this.decodeText(update.baseContent) :
+                    [
+                        vscode.l10n.t('Overleaf uploaded file'),
+                        vscode.l10n.t('Path: {fileName}', {fileName: update.remotePath}),
+                        vscode.l10n.t('Current: {summary}', {
+                            summary: this.describeBinarySyncContent(update.baseContent, update.entityType),
+                        }),
+                    ].join('\n');
+                const afterContent = update.isText ?
+                    this.decodeText(update.content) :
+                    [
+                        vscode.l10n.t('Local mirror upload'),
+                        vscode.l10n.t('Path: {fileName}', {fileName: update.remotePath}),
+                        vscode.l10n.t('Replacement: {summary}', {
+                            summary: this.describeBinarySyncContent(update.content, update.entityType),
+                        }),
+                    ].join('\n');
+                return {
+                    beforeUri: this.getSyncPreviewUri('before', update.remotePath),
+                    afterUri: this.getSyncPreviewUri('after', update.remotePath),
+                    beforeContent,
+                    afterContent,
+                    title: this.buildSyncPreviewTitle(this.buildWholeFileUpdateLabel(update), update.remotePath),
+                    key: `update:${update.remotePath}:full`,
+                } satisfies SyncPreviewDocument;
+            }
+
+            const block = this.buildTextSyncBlocks(update).find((item) => item.id === target.blockId);
+            if (!block) {
                 return undefined;
             }
 
@@ -2883,8 +3248,19 @@ export class CodexBridgeProvider {
                 beforeUri: this.getSyncPreviewUri('before', create.remotePath),
                 afterUri: this.getSyncPreviewUri('after', create.remotePath),
                 beforeContent: '',
-                afterContent: this.decodeText(create.content),
-                title: this.buildSyncPreviewTitle(vscode.l10n.t('Create file'), create.remotePath),
+                afterContent: create.isText ?
+                    this.decodeText(create.content) :
+                    [
+                        vscode.l10n.t('Local mirror upload'),
+                        vscode.l10n.t('Path: {fileName}', {fileName: create.remotePath}),
+                        vscode.l10n.t('New file: {summary}', {
+                            summary: this.describeBinarySyncContent(create.content, create.entityType),
+                        }),
+                    ].join('\n'),
+                title: this.buildSyncPreviewTitle(
+                    create.entityType === 'file' ? vscode.l10n.t('Create upload') : vscode.l10n.t('Create file'),
+                    create.remotePath,
+                ),
                 key: `create:${create.remotePath}`,
             } satisfies SyncPreviewDocument;
         }
@@ -2976,17 +3352,33 @@ export class CodexBridgeProvider {
         const files: MirrorSyncPanelFileSnapshot[] = [];
 
         for (const update of plan.updates) {
-            const targets = this.buildTextSyncBlocks(update).map((block) => ({
-                target: {
-                    kind: 'update' as const,
-                    remotePath: update.remotePath,
-                    blockId: block.id,
-                },
-                label: this.buildSyncBlockLabel(block),
-                description: this.buildQuickPickPreviewSummary(block.newText || block.oldText, block.newText ? '+' : '-', '(blank)'),
-                detail: this.buildSyncBlockHeader(block),
-                preview: block.preview,
-            }));
+            const blocks = update.isText ? this.buildTextSyncBlocks(update) : [];
+            const targets = blocks.length > 0 ?
+                blocks.map((block) => ({
+                    target: {
+                        kind: 'update' as const,
+                        remotePath: update.remotePath,
+                        blockId: block.id,
+                    },
+                    label: this.buildSyncBlockLabel(block),
+                    description: this.buildQuickPickPreviewSummary(block.newText || block.oldText, block.newText ? '+' : '-', '(blank)'),
+                    detail: this.buildSyncBlockHeader(block),
+                    preview: block.preview,
+                })) :
+                [{
+                    target: {
+                        kind: 'update' as const,
+                        remotePath: update.remotePath,
+                    },
+                    label: this.buildWholeFileUpdateLabel(update),
+                    description: update.isText ?
+                        this.buildQuickPickPreviewSummary(this.decodeText(update.content), '+', '(empty file)') :
+                        this.describeBinarySyncContent(update.content, update.entityType),
+                    detail: update.entityType === 'file' ?
+                        vscode.l10n.t('Full uploaded-file replacement') :
+                        vscode.l10n.t('Full-file replacement'),
+                    preview: this.buildWholeFileUpdatePreview(update),
+                }];
             if (targets.length > 0) {
                 files.push({
                     remotePath: update.remotePath,
@@ -3005,9 +3397,12 @@ export class CodexBridgeProvider {
                         kind: 'create',
                         remotePath: create.remotePath,
                     },
-                    label: vscode.l10n.t('Create file'),
-                    description: this.buildQuickPickPreviewSummary(this.decodeText(create.content), '+', '(empty file)'),
-                    preview: this.buildCreatePreview(create.content),
+                    label: create.entityType === 'file' ? vscode.l10n.t('Create upload') : vscode.l10n.t('Create file'),
+                    description: create.isText ?
+                        this.buildQuickPickPreviewSummary(this.decodeText(create.content), '+', '(empty file)') :
+                        this.describeBinarySyncContent(create.content, create.entityType),
+                    detail: create.remotePath,
+                    preview: this.buildCreateTargetPreview(create),
                 }],
             });
         }
@@ -3064,9 +3459,11 @@ export class CodexBridgeProvider {
                 files: [],
                 issueGroups: [],
                 activity: this.getMirrorSyncActivitySnapshot(),
+                approvedTargets: this.mirrorSyncPanel.getApprovedTargets(),
             } satisfies MirrorSyncPanelSnapshot;
         }
 
+        const files = this.buildMirrorSyncPanelFiles(prepared.plan);
         const issueGroups: MirrorSyncIssueGroupSnapshot[] = [
             {
                 id: 'conflicts',
@@ -3099,10 +3496,11 @@ export class CodexBridgeProvider {
             summary: this.buildSyncSummary(prepared.plan),
             exportRoot: prepared.exportRoot.fsPath,
             bridgeManifestPath: this.getBridgeManifestUri(prepared.exportRoot).fsPath,
-            totalChanges: prepared.plan.updates.length + prepared.plan.creates.length + prepared.plan.renames.length + prepared.plan.deletes.length,
-            files: this.buildMirrorSyncPanelFiles(prepared.plan),
+            totalChanges: files.reduce((count, file) => count + file.targets.length, 0),
+            files,
             issueGroups,
             activity: this.getMirrorSyncActivitySnapshot(),
+            approvedTargets: this.mirrorSyncPanel.getApprovedTargets(),
         } satisfies MirrorSyncPanelSnapshot;
     }
 
@@ -3140,7 +3538,7 @@ export class CodexBridgeProvider {
         const lineCount = Math.max(1, document.lineCount);
         const entries: MirrorSyncCodeLensEntry[] = [];
         const update = prepared.plan.updates.find((item) => item.remotePath === remotePath);
-        if (update) {
+        if (update && update.isText) {
             for (const block of this.buildTextSyncBlocks(update)) {
                 const startLine = Math.min(lineCount - 1, Math.max(0, block.newLineStart - 1));
                 const endLine = Math.min(
@@ -3195,26 +3593,46 @@ export class CodexBridgeProvider {
 
         const relativePath = this.remotePathToRelativePath(target.remotePath);
         const localUri = vscode.Uri.joinPath(prepared.exportRoot, ...relativePath.split(path.sep).filter(Boolean));
-        const document = await vscode.workspace.openTextDocument(localUri);
-        const editor = await vscode.window.showTextDocument(document, {preview: false});
-
         if (target.kind === 'create' || target.kind === 'rename') {
-            const start = new vscode.Position(0, 0);
-            editor.selection = new vscode.Selection(start, start);
-            editor.revealRange(new vscode.Range(start, start), vscode.TextEditorRevealType.InCenter);
+            try {
+                const document = await vscode.workspace.openTextDocument(localUri);
+                const editor = await vscode.window.showTextDocument(document, {preview: false});
+                const start = new vscode.Position(0, 0);
+                editor.selection = new vscode.Selection(start, start);
+                editor.revealRange(new vscode.Range(start, start), vscode.TextEditorRevealType.InCenter);
+            } catch {
+                // Binary resources can still be previewed from the diff panel even if VS Code refuses to open them as text.
+            }
             return;
         }
 
         const update = prepared.plan.updates.find((item) => item.remotePath === target.remotePath);
-        const block = update && this.buildTextSyncBlocks(update).find((item) => item.id === target.blockId);
-        if (!block) {
+        if (!update) {
             return;
         }
 
-        const start = new vscode.Position(Math.max(0, block.newLineStart - 1), 0);
-        const end = new vscode.Position(Math.max(0, block.newLineEnd - 1), document.lineAt(Math.max(0, block.newLineEnd - 1)).range.end.character);
-        editor.selection = new vscode.Selection(start, end);
-        editor.revealRange(new vscode.Range(start, end), vscode.TextEditorRevealType.InCenter);
+        try {
+            const document = await vscode.workspace.openTextDocument(localUri);
+            const editor = await vscode.window.showTextDocument(document, {preview: false});
+            if (!target.blockId) {
+                const start = new vscode.Position(0, 0);
+                editor.selection = new vscode.Selection(start, start);
+                editor.revealRange(new vscode.Range(start, start), vscode.TextEditorRevealType.InCenter);
+                return;
+            }
+
+            const block = this.buildTextSyncBlocks(update).find((item) => item.id === target.blockId);
+            if (!block) {
+                return;
+            }
+
+            const start = new vscode.Position(Math.max(0, block.newLineStart - 1), 0);
+            const end = new vscode.Position(Math.max(0, block.newLineEnd - 1), document.lineAt(Math.max(0, block.newLineEnd - 1)).range.end.character);
+            editor.selection = new vscode.Selection(start, end);
+            editor.revealRange(new vscode.Range(start, end), vscode.TextEditorRevealType.InCenter);
+        } catch {
+            // Binary resources can still be previewed from the diff panel even if VS Code refuses to open them as text.
+        }
     }
 
     async openMirrorSyncTarget(target: MirrorSyncPanelTarget) {
@@ -3300,7 +3718,7 @@ export class CodexBridgeProvider {
         for (const target of selectedTargets) {
             if (target.kind === 'update') {
                 const selected = selectedUpdateBlocks.get(target.remotePath) || new Set<string>();
-                selected.add(target.blockId);
+                selected.add(target.blockId || '__full__');
                 selectedUpdateBlocks.set(target.remotePath, selected);
                 continue;
             }
@@ -3333,15 +3751,22 @@ export class CodexBridgeProvider {
                 continue;
             }
 
+            if (selectedBlockIds.has('__full__') || !update.isText) {
+                selectedPlan.updates.push(update);
+                continue;
+            }
+
             const blocks = this.buildTextSyncBlocks(update);
             const mergedText = this.applySelectedTextBlocks(
                 this.decodeText(update.baseContent),
                 blocks,
                 selectedBlockIds,
             );
-            const mergedContent = this.normalizeDocContent(new TextEncoder().encode(mergedText));
-            const mergedHash = this.hashContent(mergedContent, 'doc');
-            const baseHash = this.hashContent(update.baseContent, 'doc');
+            const mergedContent = update.entityType === 'doc' ?
+                this.normalizeDocContent(new TextEncoder().encode(mergedText)) :
+                new TextEncoder().encode(mergedText);
+            const mergedHash = this.hashContent(mergedContent, update.entityType);
+            const baseHash = this.hashContent(update.baseContent, update.entityType);
             if (mergedHash === baseHash) {
                 continue;
             }
@@ -3513,11 +3938,12 @@ export class CodexBridgeProvider {
             if (localHash === manifestEntry.hash) {
                 plan.unchangedCount += 1;
                 if (!remoteFile) {
-                    if (preferLocal && manifestEntry.entityType === 'doc' && localFile.isText) {
+                    if (preferLocal && (manifestEntry.entityType !== 'doc' || localFile.isText)) {
                         plan.creates.push({
                             ...localFile,
-                            hash: this.hashContent(localFile.content, 'doc'),
-                            content: this.normalizeDocContent(localFile.content),
+                            entityType: manifestEntry.entityType,
+                            hash: this.hashContent(localFile.content, manifestEntry.entityType),
+                            content: this.getComparableContent(localFile.content, manifestEntry.entityType),
                         });
                         continue;
                     }
@@ -3527,12 +3953,18 @@ export class CodexBridgeProvider {
                     });
                 } else {
                     const remoteHash = this.hashContent(remoteFile.content, remoteFile.entityType);
-                    if (preferLocal && remoteFile.entityType === 'doc' && manifestEntry.entityType === 'doc' && localFile.isText && remoteHash !== manifestEntry.hash) {
+                    if (
+                        preferLocal &&
+                        remoteFile.entityType === manifestEntry.entityType &&
+                        remoteHash !== manifestEntry.hash &&
+                        (manifestEntry.entityType !== 'doc' || localFile.isText)
+                    ) {
                         plan.updates.push({
                             ...localFile,
-                            hash: this.hashContent(localFile.content, 'doc'),
-                            baseContent: this.normalizeDocContent(remoteFile.content),
-                            content: this.normalizeDocContent(localFile.content),
+                            entityType: manifestEntry.entityType,
+                            hash: this.hashContent(localFile.content, manifestEntry.entityType),
+                            baseContent: this.getComparableContent(remoteFile.content, manifestEntry.entityType),
+                            content: this.getComparableContent(localFile.content, manifestEntry.entityType),
                         });
                         continue;
                     }
@@ -3547,11 +3979,12 @@ export class CodexBridgeProvider {
             }
 
             if (!remoteFile) {
-                if (preferLocal && manifestEntry.entityType === 'doc' && localFile.isText) {
+                if (preferLocal && (manifestEntry.entityType !== 'doc' || localFile.isText)) {
                     plan.creates.push({
                         ...localFile,
-                        hash: this.hashContent(localFile.content, 'doc'),
-                        content: this.normalizeDocContent(localFile.content),
+                        entityType: manifestEntry.entityType,
+                        hash: this.hashContent(localFile.content, manifestEntry.entityType),
+                        content: this.getComparableContent(localFile.content, manifestEntry.entityType),
                     });
                     continue;
                 }
@@ -3573,12 +4006,17 @@ export class CodexBridgeProvider {
                 continue;
             }
 
-            if (preferLocal && manifestEntry.entityType === 'doc' && remoteFile.entityType === 'doc' && localFile.isText) {
+            if (
+                preferLocal &&
+                manifestEntry.entityType === remoteFile.entityType &&
+                (manifestEntry.entityType !== 'doc' || localFile.isText)
+            ) {
                 plan.updates.push({
                     ...localFile,
-                    hash: this.hashContent(localFile.content, 'doc'),
-                    baseContent: this.normalizeDocContent(remoteFile.content),
-                    content: this.normalizeDocContent(localFile.content),
+                    entityType: manifestEntry.entityType,
+                    hash: this.hashContent(localFile.content, manifestEntry.entityType),
+                    baseContent: this.getComparableContent(remoteFile.content, manifestEntry.entityType),
+                    content: this.getComparableContent(localFile.content, manifestEntry.entityType),
                 });
                 continue;
             }
@@ -3591,15 +4029,7 @@ export class CodexBridgeProvider {
                 continue;
             }
 
-            if (manifestEntry.entityType !== 'doc') {
-                plan.unsupported.push({
-                    remotePath: manifestEntry.remotePath,
-                    reason: vscode.l10n.t('Existing uploaded files do not support character-level sync yet.'),
-                });
-                continue;
-            }
-
-            if (!localFile.isText) {
+            if (manifestEntry.entityType === 'doc' && !localFile.isText) {
                 plan.unsupported.push({
                     remotePath: manifestEntry.remotePath,
                     reason: vscode.l10n.t('Binary content cannot be synced as an Overleaf text document.'),
@@ -3609,9 +4039,10 @@ export class CodexBridgeProvider {
 
             plan.updates.push({
                 ...localFile,
+                entityType: manifestEntry.entityType,
                 hash: localHash,
-                baseContent: this.normalizeDocContent(remoteFile.content),
-                content: this.normalizeDocContent(localFile.content),
+                baseContent: this.getComparableContent(remoteFile.content, manifestEntry.entityType),
+                content: this.getComparableContent(localFile.content, manifestEntry.entityType),
             });
         }
 
@@ -3624,22 +4055,23 @@ export class CodexBridgeProvider {
             if (remoteFile) {
                 const remoteHash = this.hashContent(remoteFile.content, remoteFile.entityType);
                 const localHash = this.hashContent(localFile.content, remoteFile.entityType);
-                if (remoteFile.entityType === 'doc' && localHash === remoteHash) {
+                if (localHash === remoteHash) {
                     plan.alreadyCurrent.push({
                         remotePath: localFile.remotePath,
                         entityType: remoteFile.entityType,
-                        text: true,
+                        text: this.isTextDocCandidate(localFile.remotePath, remoteFile.content),
                         hash: localHash,
                     });
                     continue;
                 }
 
-                if (this.shouldPreferLocal(localFile.remotePath) && remoteFile.entityType === 'doc' && localFile.isText) {
+                if (this.shouldPreferLocal(localFile.remotePath) && (remoteFile.entityType !== 'doc' || localFile.isText)) {
                     plan.updates.push({
                         ...localFile,
-                        hash: this.hashContent(localFile.content, 'doc'),
-                        baseContent: this.normalizeDocContent(remoteFile.content),
-                        content: this.normalizeDocContent(localFile.content),
+                        entityType: remoteFile.entityType,
+                        hash: this.hashContent(localFile.content, remoteFile.entityType),
+                        baseContent: this.getComparableContent(remoteFile.content, remoteFile.entityType),
+                        content: this.getComparableContent(localFile.content, remoteFile.entityType),
                     });
                     continue;
                 }
@@ -3651,18 +4083,12 @@ export class CodexBridgeProvider {
                 continue;
             }
 
-            if (!localFile.isText) {
-                plan.unsupported.push({
-                    remotePath: localFile.remotePath,
-                    reason: vscode.l10n.t('New binary files are not supported by mirror sync yet.'),
-                });
-                continue;
-            }
-
+            const createEntityType = localFile.isText ? 'doc' : 'file';
             plan.creates.push({
                 ...localFile,
-                hash: this.hashContent(localFile.content, 'doc'),
-                content: this.normalizeDocContent(localFile.content),
+                entityType: createEntityType,
+                hash: this.hashContent(localFile.content, createEntityType),
+                content: this.getComparableContent(localFile.content, createEntityType),
             });
         }
 
@@ -3724,18 +4150,29 @@ export class CodexBridgeProvider {
         for (const update of plan.updates) {
             const uri = this.remotePathToUri(update.remotePath);
             this.logAutoSyncDebug(`applyProjectSyncPlan update ${update.remotePath}`);
-            await this.retryMirrorOperation(vscode.l10n.t('syncing text update {fileName}', {
+            await this.retryMirrorOperation(vscode.l10n.t('syncing update {fileName}', {
                 fileName: this.remotePathToRelativePath(update.remotePath),
             }), async () => {
-                await this.vfs.writeFile(uri, update.content, false, true);
+                if (update.entityType === 'doc') {
+                    await this.vfs.writeFile(uri, update.content, false, true);
+                    return;
+                }
+                await this.replaceUploadedFile(update.remotePath, update.content);
             });
-            this.recordMirrorActivity('info', vscode.l10n.t('Synced text update: {fileName}', {
-                fileName: this.remotePathToRelativePath(update.remotePath),
-            }));
+            this.recordMirrorActivity(
+                'info',
+                update.entityType === 'doc' ?
+                    vscode.l10n.t('Synced text update: {fileName}', {
+                        fileName: this.remotePathToRelativePath(update.remotePath),
+                    }) :
+                    vscode.l10n.t('Synced uploaded file replacement: {fileName}', {
+                        fileName: this.remotePathToRelativePath(update.remotePath),
+                    }),
+            );
             nextManifestEntries.set(update.remotePath, {
                 remotePath: update.remotePath,
-                entityType: 'doc',
-                text: true,
+                entityType: update.entityType,
+                text: update.isText,
                 hash: update.hash,
             });
         }
@@ -3766,14 +4203,29 @@ export class CodexBridgeProvider {
 
         for (const create of plan.creates) {
             this.logAutoSyncDebug(`applyProjectSyncPlan create ${create.remotePath}`);
-            await this.createTextDocument(create.remotePath, create.content);
-            this.recordMirrorActivity('info', vscode.l10n.t('Synced new file: {fileName}', {
-                fileName: this.remotePathToRelativePath(create.remotePath),
-            }));
+            if (create.entityType === 'doc') {
+                await this.createTextDocument(create.remotePath, create.content);
+            } else {
+                await this.retryMirrorOperation(vscode.l10n.t('creating upload {fileName}', {
+                    fileName: this.remotePathToRelativePath(create.remotePath),
+                }), async () => {
+                    await this.createUploadedFile(create.remotePath, create.content);
+                });
+            }
+            this.recordMirrorActivity(
+                'info',
+                create.entityType === 'doc' ?
+                    vscode.l10n.t('Synced new file: {fileName}', {
+                        fileName: this.remotePathToRelativePath(create.remotePath),
+                    }) :
+                    vscode.l10n.t('Synced new upload: {fileName}', {
+                        fileName: this.remotePathToRelativePath(create.remotePath),
+                    }),
+            );
             nextManifestEntries.set(create.remotePath, {
                 remotePath: create.remotePath,
-                entityType: 'doc',
-                text: true,
+                entityType: create.entityType,
+                text: create.isText,
                 hash: create.hash,
             });
         }
@@ -4007,7 +4459,7 @@ export class CodexBridgeProvider {
             await this.applyProjectSyncPlan(prepared.exportRoot, prepared.manifest, selectedPlan);
         });
 
-        const totalSelectableChanges = prepared.plan.updates.length + prepared.plan.creates.length + prepared.plan.renames.length + prepared.plan.deletes.length;
+        const totalSelectableChanges = this.countSelectableTargets(prepared.plan);
         const message = this.buildSyncCompletionMessage(selectedPlan, targets.length, totalSelectableChanges);
         if (showMessage) {
             vscode.window.showInformationMessage(message);
@@ -4442,6 +4894,9 @@ export class CodexBridgeProvider {
             }),
             vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.refreshMirrorSyncPanel`, async () => {
                 await this.mirrorSyncPanel.refresh();
+            }),
+            vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.reviewMirrorIssues`, async () => {
+                await this.mirrorSyncPanel.reviewIssues();
             }),
             vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.showMirrorSyncLog`, () => {
                 this.showMirrorSyncOutput();

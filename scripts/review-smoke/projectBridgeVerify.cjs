@@ -345,7 +345,10 @@ async function main() {
         );
         assertCondition(
             bridgeMetadata.exportMetadata.binaryPolicy &&
-            bridgeMetadata.exportMetadata.binaryPolicy.renameExistingBinary === true,
+            bridgeMetadata.exportMetadata.binaryPolicy.renameExistingBinary === true &&
+            bridgeMetadata.exportMetadata.binaryPolicy.createBinary === true &&
+            bridgeMetadata.exportMetadata.binaryPolicy.overwriteBinary === true &&
+            bridgeMetadata.exportMetadata.binaryPolicy.autoSyncBinary === false,
             'Bridge metadata is missing the binary sync policy',
         );
 
@@ -372,13 +375,34 @@ async function main() {
             '\\end{document}',
             '',
         ].join('\n'), 'utf8');
+        const approveRequestId = `bridge-approve-${bridgeStamp}`;
+        fs.writeFileSync(
+            bridgeMetadata.exportMetadata.bridgeRequestPath,
+            JSON.stringify({
+                id: approveRequestId,
+                action: 'setApproval',
+                approved: true,
+                remotePaths: [bridgeTempRemotePath],
+            }, null, 2),
+            'utf8',
+        );
+        const approveResponse = await waitForJsonFile(
+            bridgeMetadata.exportMetadata.bridgeResponsePath,
+            'bridge setApproval response',
+            (value) => value && value.id === approveRequestId,
+        );
+        assertCondition(approveResponse.ok === true, `Bridge setApproval request failed: ${approveResponse.message}`);
+        assertCondition(
+            Array.isArray(approveResponse.snapshot?.approvedTargets) &&
+            approveResponse.snapshot.approvedTargets.some((target) => target.remotePath === bridgeTempRemotePath),
+            'Bridge setApproval response did not expose the approved mirror target',
+        );
         const syncRequestId = `bridge-sync-${bridgeStamp}`;
         fs.writeFileSync(
             bridgeMetadata.exportMetadata.bridgeRequestPath,
             JSON.stringify({
                 id: syncRequestId,
                 action: 'syncApproved',
-                remotePaths: [bridgeTempRemotePath],
             }, null, 2),
             'utf8',
         );
