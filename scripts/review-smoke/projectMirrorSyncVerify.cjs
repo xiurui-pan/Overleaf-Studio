@@ -448,11 +448,56 @@ async function main() {
         assertCondition(exportRoot && fs.existsSync(exportRoot), 'Project mirror folder was not auto-initialized for reviewed sync');
         const manifestPath = path.join(exportRoot, '.overleaf-workshop-sync.json');
         assertCondition(fs.existsSync(manifestPath), 'Sync manifest was not written during automatic mirror initialization');
+        const ignoredMetadataRemotePaths = [
+            '/.overleaf-workshop-sync.json',
+            '/.overleaf-workshop-bridge.json',
+            '/.overleaf-workshop-reviews.json',
+        ];
+        assertCondition(
+            fs.existsSync(path.join(exportRoot, '.overleaf-workshop-reviews.json')),
+            'The local review snapshot was not written into the mirror root',
+        );
         const bootstrapPanel = await invokeHost('mirrorSyncTreeSnapshot');
         assertCondition(bootstrapPanel.snapshot && bootstrapPanel.snapshot.status, 'Mirror Sync panel snapshot was not available');
         assertCondition(
             Array.isArray(bootstrapPanel.tree) && bootstrapPanel.tree.some((node) => node.label.includes('Pending Changes')),
             'Mirror Sync tree did not expose the pending-changes group',
+        );
+        const bootstrapSnapshot = await invokeHost('mirrorSyncPanelSnapshot');
+        assertCondition(
+            !(bootstrapSnapshot.snapshot?.files || []).some((file) => ignoredMetadataRemotePaths.includes(file.remotePath)),
+            'Mirror Sync panel should not surface internal bridge metadata files as pending project changes',
+        );
+        assertCondition(
+            !((bootstrapSnapshot.snapshot?.issueGroups || []).flatMap((group) => group.items || []))
+                .some((item) => ignoredMetadataRemotePaths.includes(item.remotePath)),
+            'Mirror Sync panel should not surface internal bridge metadata files as mirror issues',
+        );
+
+        const poisonedManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+        poisonedManifest.files.push({
+            remotePath: '/.overleaf-workshop-reviews.json',
+            entityType: 'doc',
+            text: true,
+            hash: `poisoned-metadata-${Date.now()}`,
+        });
+        fs.writeFileSync(manifestPath, JSON.stringify(poisonedManifest, null, 2), 'utf8');
+
+        await invokeHost('previewProjectMirrorSync');
+        const sanitizedManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+        assertCondition(
+            !sanitizedManifest.files.some((file) => ignoredMetadataRemotePaths.includes(file.remotePath)),
+            'Mirror Sync manifest should scrub leaked internal metadata entries before planning a sync',
+        );
+        const sanitizedPanel = await invokeHost('mirrorSyncPanelSnapshot');
+        assertCondition(
+            !(sanitizedPanel.snapshot?.files || []).some((file) => ignoredMetadataRemotePaths.includes(file.remotePath)),
+            'Mirror Sync should keep ignoring internal metadata files after sanitizing a stale manifest',
+        );
+        assertCondition(
+            !((sanitizedPanel.snapshot?.issueGroups || []).flatMap((group) => group.items || []))
+                .some((item) => ignoredMetadataRemotePaths.includes(item.remotePath)),
+            'Mirror Sync should not report leaked metadata files as conflicts after manifest sanitization',
         );
 
         const stamp = new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14);

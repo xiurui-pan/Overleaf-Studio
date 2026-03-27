@@ -339,6 +339,7 @@ export class CodexBridgeProvider {
     ]);
     private readonly syncManifestFileName = '.overleaf-workshop-sync.json';
     private readonly bridgeMetadataFileName = '.overleaf-workshop-bridge.json';
+    private readonly reviewSnapshotFileName = '.overleaf-workshop-reviews.json';
     private readonly syncPreviewScheme = `${ROOT_NAME}-sync-preview`;
     private readonly syncPreviewContent = new Map<string, string>();
     private readonly syncPreviewEmitter = new vscode.EventEmitter<vscode.Uri>();
@@ -788,7 +789,7 @@ export class CodexBridgeProvider {
     }
 
     private getProjectReviewSnapshotUri(exportRoot: vscode.Uri) {
-        return vscode.Uri.joinPath(exportRoot, '.overleaf-workshop-reviews.json');
+        return vscode.Uri.joinPath(exportRoot, this.reviewSnapshotFileName);
     }
 
     private getBridgeReviewSnapshotUri(bridgeRoot: vscode.Uri) {
@@ -1712,7 +1713,22 @@ export class CodexBridgeProvider {
     }
 
     private isIgnoredMirrorMetadataPath(fileName: string) {
-        return fileName === this.syncManifestFileName || fileName === this.bridgeMetadataFileName;
+        const normalized = fileName.replace(/\\/g, '/').replace(/^\/+/, '');
+        const baseName = path.posix.basename(normalized);
+        return baseName === this.syncManifestFileName ||
+            baseName === this.bridgeMetadataFileName ||
+            baseName === this.reviewSnapshotFileName;
+    }
+
+    private isIgnoredMirrorMetadataRemotePath(remotePath: string) {
+        return this.isIgnoredMirrorMetadataPath(this.remotePathToRelativePath(remotePath));
+    }
+
+    private sanitizeSyncManifest(manifest: SyncManifest) {
+        return {
+            ...manifest,
+            files: manifest.files.filter((entry) => !this.isIgnoredMirrorMetadataRemotePath(entry.remotePath)),
+        } satisfies SyncManifest;
     }
 
     private remotePathToUri(remotePath: string) {
@@ -1850,6 +1866,7 @@ export class CodexBridgeProvider {
             try {
                 await this.vfs.init();
                 const entries = this.vfs.walk((entity) => entity._type === 'doc' || entity._type === 'file')
+                    .filter((entry) => !this.isIgnoredMirrorMetadataRemotePath(entry.path))
                     .sort((left, right) => left.path.localeCompare(right.path));
                 const files: RemoteProjectFile[] = [];
 
@@ -1881,6 +1898,7 @@ export class CodexBridgeProvider {
             projectName: this.vfs.projectName,
             updatedAt: new Date().toISOString(),
             files: fileEntries
+                .filter((entry) => !this.isIgnoredMirrorMetadataRemotePath(entry.remotePath))
                 .map((entry) => ({
                     remotePath: entry.remotePath,
                     entityType: entry.entityType,
@@ -1904,7 +1922,14 @@ export class CodexBridgeProvider {
             if (parsed.version !== 1 || !Array.isArray(parsed.files)) {
                 return undefined;
             }
-            return parsed;
+            const sanitized = this.sanitizeSyncManifest(parsed);
+            if (sanitized.files.length !== parsed.files.length) {
+                await vscode.workspace.fs.writeFile(
+                    this.getSyncManifestUri(exportRoot),
+                    new TextEncoder().encode(JSON.stringify(sanitized, null, 2)),
+                );
+            }
+            return sanitized;
         } catch {
             return undefined;
         }
