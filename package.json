@@ -460,12 +460,14 @@
       {
         "command": "overleaf-workshop.collaboration.configureMirrorSyncMode",
         "title": "%commands.collaboration.configureMirrorSyncMode.title%",
+        "icon": "$(settings-gear)",
         "enablement": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
         "category": "%extension.displayName%"
       },
       {
         "command": "overleaf-workshop.collaboration.refreshProjectMirrorFromOverleaf",
         "title": "%commands.collaboration.refreshProjectMirrorFromOverleaf.title%",
+        "icon": "$(refresh)",
         "enablement": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
         "category": "%extension.displayName%"
       },
@@ -493,6 +495,7 @@
       {
         "command": "overleaf-workshop.collaboration.copyBridgeMetadataPath",
         "title": "%commands.collaboration.copyBridgeMetadataPath.title%",
+        "icon": "$(copy)",
         "enablement": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
         "category": "%extension.displayName%"
       },
@@ -726,6 +729,36 @@
         {
           "command": "overleaf-workshop.collaboration.addComment",
           "when": "editorHasSelection && (resourceScheme == overleaf-workshop || overleaf-workshop.activate)"
+        },
+        {
+          "command": "overleaf-workshop.collaboration.copyProjectSnapshotPath",
+          "when": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
+          "group": "9_mirrorSync@1"
+        },
+        {
+          "command": "overleaf-workshop.collaboration.syncProjectMirror",
+          "when": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
+          "group": "9_mirrorSync@2"
+        },
+        {
+          "command": "overleaf-workshop.collaboration.reviewProjectMirrorSync",
+          "when": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
+          "group": "9_mirrorSync@3"
+        },
+        {
+          "command": "overleaf-workshop.collaboration.configureMirrorSyncMode",
+          "when": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
+          "group": "9_mirrorSync@4"
+        },
+        {
+          "command": "overleaf-workshop.collaboration.refreshProjectMirrorFromOverleaf",
+          "when": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
+          "group": "9_mirrorSync@5"
+        },
+        {
+          "command": "overleaf-workshop.collaboration.copyBridgeMetadataPath",
+          "when": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
+          "group": "9_mirrorSync@6"
         }
       ],
       "view/title": [
@@ -777,17 +810,17 @@
           "group": "navigation@2"
         },
         {
-          "command": "overleaf-workshop.collaboration.copyProjectSnapshotPath",
+          "command": "overleaf-workshop.collaboration.copyBridgeMetadataPath",
           "when": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
           "group": "navigation@3"
         },
         {
-          "command": "overleaf-workshop.collaboration.syncProjectMirror",
+          "command": "overleaf-workshop.collaboration.configureMirrorSyncMode",
           "when": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
           "group": "navigation@4"
         },
         {
-          "command": "overleaf-workshop.collaboration.reviewProjectMirrorSync",
+          "command": "overleaf-workshop.collaboration.refreshProjectMirrorFromOverleaf",
           "when": "resourceScheme == overleaf-workshop || overleaf-workshop.activate",
           "group": "navigation@5"
         }
