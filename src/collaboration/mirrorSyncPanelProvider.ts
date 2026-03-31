@@ -70,9 +70,9 @@ export interface MirrorSyncPanelHost {
     loadMirrorSyncPanelSnapshot(): Promise<MirrorSyncPanelSnapshot | undefined>;
     openMirrorSyncTarget(target: MirrorSyncPanelTarget): Promise<void>;
     syncMirrorSyncTargets(targets: MirrorSyncPanelTarget[]): Promise<boolean>;
-    openMirrorSyncIssue(issue: MirrorSyncIssueSnapshot): Promise<void>;
-    keepLocalMirrorIssue(issue: MirrorSyncIssueSnapshot): Promise<boolean>;
-    keepRemoteMirrorIssue(issue: MirrorSyncIssueSnapshot): Promise<boolean>;
+    openMirrorSyncIssue(issue: MirrorSyncIssueSnapshot | {snapshot?: MirrorSyncIssueSnapshot}): Promise<void>;
+    keepLocalMirrorIssue(issue: MirrorSyncIssueSnapshot | {snapshot?: MirrorSyncIssueSnapshot}): Promise<boolean>;
+    keepRemoteMirrorIssue(issue: MirrorSyncIssueSnapshot | {snapshot?: MirrorSyncIssueSnapshot}): Promise<boolean>;
     showMirrorSyncOutput(): void;
 }
 
@@ -419,17 +419,17 @@ export class MirrorSyncPanelProvider implements vscode.TreeDataProvider<MirrorSy
         await this.host.openMirrorSyncTarget(target);
     }
 
-    async openIssue(issue: MirrorSyncIssueSnapshot) {
+    async openIssue(issue: MirrorSyncIssueSnapshot | {snapshot?: MirrorSyncIssueSnapshot}) {
         await this.host.openMirrorSyncIssue(issue);
     }
 
-    async keepLocalIssue(issue: MirrorSyncIssueSnapshot) {
+    async keepLocalIssue(issue: MirrorSyncIssueSnapshot | {snapshot?: MirrorSyncIssueSnapshot}) {
         const updated = await this.host.keepLocalMirrorIssue(issue);
         await this.refresh();
         return updated;
     }
 
-    async keepRemoteIssue(issue: MirrorSyncIssueSnapshot) {
+    async keepRemoteIssue(issue: MirrorSyncIssueSnapshot | {snapshot?: MirrorSyncIssueSnapshot}) {
         const updated = await this.host.keepRemoteMirrorIssue(issue);
         await this.refresh();
         return updated;

@@ -306,6 +306,7 @@ class ReviewMessageItem extends vscode.TreeItem {
 export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeItem>, vscode.Disposable {
     private readonly onDidChangeTreeDataEmitter = new vscode.EventEmitter<ReviewTreeItem | undefined | void>();
     readonly onDidChangeTreeData = this.onDidChangeTreeDataEmitter.event;
+    private readonly reviewLoadTimeoutMs = 15000;
 
     private readonly reviewView: vscode.TreeView<ReviewTreeItem>;
     private readonly openCommentDecoration: vscode.TextEditorDecorationType;
@@ -558,6 +559,31 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
         this.reviewExportCache = undefined;
     }
 
+    private getReviewLoadErrorMessage(error: unknown) {
+        if (error instanceof Error && error.message) {
+            return error.message;
+        }
+        return vscode.l10n.t('Review data could not be loaded.');
+    }
+
+    private async loadReviewDataWithTimeout() {
+        return await new Promise<Awaited<ReturnType<VirtualFileSystem['getAllDocumentReviews']>>>((resolve, reject) => {
+            const timeout = setTimeout(() => {
+                reject(new Error(vscode.l10n.t('Timed out while loading review data.')));
+            }, this.reviewLoadTimeoutMs);
+
+            void this.vfs.getAllDocumentReviews()
+                .then((reviewData) => {
+                    clearTimeout(timeout);
+                    resolve(reviewData);
+                })
+                .catch((error) => {
+                    clearTimeout(timeout);
+                    reject(error);
+                });
+        });
+    }
+
     private async pollForReviewChanges() {
         if (this.pollRefreshInFlight || !this.initialized) {
             return;
@@ -582,7 +608,7 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
         }
 
         try {
-            const reviewData = await this.vfs.getAllDocumentReviews();
+            const reviewData = await this.loadReviewDataWithTimeout();
             this.initialized = true;
             if (!reviewData) {
                 this.reviewRecords = {};
@@ -597,16 +623,22 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
             this.initialized = true;
             this.reviewRecords = {};
             this.reviewThreads = {};
-            this.unsupportedReason = vscode.l10n.t('Review data could not be loaded.');
+            this.unsupportedReason = this.getReviewLoadErrorMessage(error);
         }
 
         this.markReviewExportDirty();
         this.pruneAnchorSnapshots();
-        await this.syncActiveReviewDocument(vscode.window.activeTextEditor);
         this.refreshTree();
-        await this.runDecorationRefresh();
-        await this.syncReviewViewToEditor(vscode.window.activeTextEditor, false);
-        await this.applyPendingFileSelection();
+        try {
+            await this.syncActiveReviewDocument(vscode.window.activeTextEditor);
+            this.refreshTree();
+            await this.runDecorationRefresh();
+            await this.syncReviewViewToEditor(vscode.window.activeTextEditor, false);
+            await this.applyPendingFileSelection();
+        } catch (error) {
+            console.warn('[Overleaf Workshop] Review panel post-load refresh failed:', error);
+            this.refreshTree();
+        }
     }
 
     private refreshTree() {

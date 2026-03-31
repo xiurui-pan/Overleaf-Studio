@@ -1735,12 +1735,44 @@ export class CodexBridgeProvider {
         return this.vfs.pathToUri(...remotePath.split('/').filter(Boolean));
     }
 
-    private remotePathToRelativePath(remotePath: string) {
-        return remotePath.replace(/^\//, '').split('/').join(path.sep);
+    private remotePathToRelativePath(remotePath?: string) {
+        return (remotePath || '').replace(/^\//, '').split('/').join(path.sep);
     }
 
     private relativePathToRemotePath(relativePath: string) {
         return `/${relativePath.split(path.sep).join('/')}`;
+    }
+
+    private normalizeMirrorSyncTarget(
+        value: MirrorSyncPanelTarget | MirrorSyncPanelFileSnapshot | {snapshot?: MirrorSyncPanelTarget | MirrorSyncPanelFileSnapshot} | undefined,
+    ) {
+        const candidate = (() => {
+            if (!value) {
+                return undefined;
+            }
+            const direct = value as MirrorSyncPanelTarget;
+            if (typeof direct.kind === 'string' && typeof direct.remotePath === 'string') {
+                return direct;
+            }
+
+            const snapshot = (value as {snapshot?: MirrorSyncPanelTarget | MirrorSyncPanelFileSnapshot}).snapshot;
+            const nestedTarget = snapshot as MirrorSyncPanelTarget | undefined;
+            if (nestedTarget && typeof nestedTarget.kind === 'string' && typeof nestedTarget.remotePath === 'string') {
+                return nestedTarget;
+            }
+
+            const fileSnapshot = (snapshot || value) as MirrorSyncPanelFileSnapshot;
+            return fileSnapshot.targets?.[0]?.target;
+        })();
+
+        return candidate && typeof candidate.remotePath === 'string' ? candidate : undefined;
+    }
+
+    private normalizeMirrorSyncIssue(
+        value: MirrorSyncIssueSnapshot | {snapshot?: MirrorSyncIssueSnapshot} | undefined,
+    ) {
+        const candidate = ((value as {snapshot?: MirrorSyncIssueSnapshot} | undefined)?.snapshot || value) as MirrorSyncIssueSnapshot | undefined;
+        return candidate && typeof candidate.remotePath === 'string' && typeof candidate.reason === 'string' ? candidate : undefined;
     }
 
     private normalizeDocContent(content: Uint8Array) {
@@ -3766,14 +3798,20 @@ export class CodexBridgeProvider {
         }
     }
 
-    async openMirrorSyncTarget(target: MirrorSyncPanelTarget) {
+    async openMirrorSyncTarget(target: MirrorSyncPanelTarget | MirrorSyncPanelFileSnapshot | {snapshot?: MirrorSyncPanelTarget | MirrorSyncPanelFileSnapshot}) {
+        const normalizedTarget = this.normalizeMirrorSyncTarget(target);
+        if (!normalizedTarget) {
+            vscode.window.showWarningMessage(vscode.l10n.t('The selected mirror change could not be resolved.'));
+            return;
+        }
+
         const prepared = this.latestMirrorSyncPlan || await this.prepareProjectSyncPlan({interactive: false});
         if (!prepared) {
             return;
         }
         this.latestMirrorSyncPlan = prepared;
-        await this.openMirrorFileForTarget(prepared, target);
-        await this.showSyncPreviewDocument(prepared.plan, target as SyncQuickPickTarget);
+        await this.openMirrorFileForTarget(prepared, normalizedTarget);
+        await this.showSyncPreviewDocument(prepared.plan, normalizedTarget as SyncQuickPickTarget);
     }
 
     private async showMirrorIssuePreview(prepared: PreparedProjectSyncPlan, issue: MirrorSyncIssueSnapshot) {
@@ -3831,13 +3869,19 @@ export class CodexBridgeProvider {
         );
     }
 
-    async openMirrorSyncIssue(issue: MirrorSyncIssueSnapshot) {
+    async openMirrorSyncIssue(issue: MirrorSyncIssueSnapshot | {snapshot?: MirrorSyncIssueSnapshot}) {
+        const normalizedIssue = this.normalizeMirrorSyncIssue(issue);
+        if (!normalizedIssue) {
+            vscode.window.showWarningMessage(vscode.l10n.t('The selected mirror issue could not be resolved.'));
+            return;
+        }
+
         const prepared = this.latestMirrorSyncPlan || await this.prepareProjectSyncPlan({interactive: false});
         if (!prepared) {
             return;
         }
         this.latestMirrorSyncPlan = prepared;
-        await this.showMirrorIssuePreview(prepared, issue);
+        await this.showMirrorIssuePreview(prepared, normalizedIssue);
     }
 
     private buildSelectedProjectSyncPlan(plan: ProjectSyncPlan, selectedTargets: SyncQuickPickTarget[]) {
@@ -4601,20 +4645,26 @@ export class CodexBridgeProvider {
         return true;
     }
 
-    async keepLocalMirrorIssue(issue: MirrorSyncIssueSnapshot, options: SyncMirrorTargetsOptions = {}) {
-        this.forcedLocalPaths.add(issue.remotePath);
-        const prepared = await this.prepareProjectSyncPlan({interactive: options.confirm !== false});
-        if (!prepared) {
-            this.forcedLocalPaths.delete(issue.remotePath);
+    async keepLocalMirrorIssue(issue: MirrorSyncIssueSnapshot | {snapshot?: MirrorSyncIssueSnapshot}, options: SyncMirrorTargetsOptions = {}) {
+        const normalizedIssue = this.normalizeMirrorSyncIssue(issue);
+        if (!normalizedIssue) {
+            vscode.window.showWarningMessage(vscode.l10n.t('The selected mirror issue could not be resolved.'));
             return false;
         }
 
-        const targets = this.collectTargetsForRemotePath(prepared.plan, issue.remotePath);
+        this.forcedLocalPaths.add(normalizedIssue.remotePath);
+        const prepared = await this.prepareProjectSyncPlan({interactive: options.confirm !== false});
+        if (!prepared) {
+            this.forcedLocalPaths.delete(normalizedIssue.remotePath);
+            return false;
+        }
+
+        const targets = this.collectTargetsForRemotePath(prepared.plan, normalizedIssue.remotePath);
         if (targets.length === 0) {
-            this.forcedLocalPaths.delete(issue.remotePath);
+            this.forcedLocalPaths.delete(normalizedIssue.remotePath);
             if (options.showMessage !== false) {
                 vscode.window.showWarningMessage(vscode.l10n.t('No syncable local action is available for {fileName}.', {
-                    fileName: this.remotePathToRelativePath(issue.remotePath),
+                    fileName: this.remotePathToRelativePath(normalizedIssue.remotePath),
                 }));
             }
             return false;
@@ -4622,7 +4672,7 @@ export class CodexBridgeProvider {
 
         const applied = await this.syncMirrorSyncTargets(targets, options);
         if (!applied) {
-            this.forcedLocalPaths.delete(issue.remotePath);
+            this.forcedLocalPaths.delete(normalizedIssue.remotePath);
         }
         return applied;
     }
@@ -4685,11 +4735,17 @@ export class CodexBridgeProvider {
         this.scheduleMirrorSyncPanelRefresh();
     }
 
-    async keepRemoteMirrorIssue(issue: MirrorSyncIssueSnapshot, options: SyncMirrorTargetsOptions = {}) {
+    async keepRemoteMirrorIssue(issue: MirrorSyncIssueSnapshot | {snapshot?: MirrorSyncIssueSnapshot}, options: SyncMirrorTargetsOptions = {}) {
+        const normalizedIssue = this.normalizeMirrorSyncIssue(issue);
+        if (!normalizedIssue) {
+            vscode.window.showWarningMessage(vscode.l10n.t('The selected mirror issue could not be resolved.'));
+            return false;
+        }
+
         if (options.confirm !== false) {
             const confirmation = await vscode.window.showWarningMessage(
                 vscode.l10n.t('Replace the local mirror copy with the current Overleaf version for {fileName}?', {
-                    fileName: this.remotePathToRelativePath(issue.remotePath),
+                    fileName: this.remotePathToRelativePath(normalizedIssue.remotePath),
                 }),
                 {modal: true},
                 vscode.l10n.t('Keep Overleaf'),
@@ -4711,11 +4767,11 @@ export class CodexBridgeProvider {
             location: vscode.ProgressLocation.Notification,
             title: vscode.l10n.t('Updating the local mirror from Overleaf...'),
         }, async () => {
-            await this.refreshSingleMirrorIssueFromOverleaf(issue, ensured.rootUri, ensured.manifest);
+            await this.refreshSingleMirrorIssueFromOverleaf(normalizedIssue, ensured.rootUri, ensured.manifest);
         });
         if (options.showMessage !== false) {
             vscode.window.showInformationMessage(vscode.l10n.t('Updated the local mirror from Overleaf for {fileName}.', {
-                fileName: this.remotePathToRelativePath(issue.remotePath),
+                fileName: this.remotePathToRelativePath(normalizedIssue.remotePath),
             }));
         }
         return true;
@@ -5032,10 +5088,10 @@ export class CodexBridgeProvider {
             vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.showMirrorSyncLog`, () => {
                 this.showMirrorSyncOutput();
             }),
-            vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.openMirrorSyncTarget`, async (target: MirrorSyncPanelTarget) => {
+            vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.openMirrorSyncTarget`, async (target: MirrorSyncPanelTarget | MirrorSyncPanelFileSnapshot | {snapshot?: MirrorSyncPanelTarget | MirrorSyncPanelFileSnapshot}) => {
                 await this.openMirrorSyncTarget(target);
             }),
-            vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.openMirrorSyncIssue`, async (issue: MirrorSyncIssueSnapshot) => {
+            vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.openMirrorSyncIssue`, async (issue: MirrorSyncIssueSnapshot | {snapshot?: MirrorSyncIssueSnapshot}) => {
                 await this.openMirrorSyncIssue(issue);
             }),
             vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.toggleMirrorSyncTargetApproval`, async (target: MirrorSyncPanelTarget) => {
@@ -5056,10 +5112,10 @@ export class CodexBridgeProvider {
             vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.syncApprovedMirrorChanges`, async () => {
                 await this.mirrorSyncPanel.syncApprovedTargets();
             }),
-            vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.keepLocalMirrorIssue`, async (issue: MirrorSyncIssueSnapshot) => {
+            vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.keepLocalMirrorIssue`, async (issue: MirrorSyncIssueSnapshot | {snapshot?: MirrorSyncIssueSnapshot}) => {
                 await this.mirrorSyncPanel.keepLocalIssue(issue);
             }),
-            vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.keepRemoteMirrorIssue`, async (issue: MirrorSyncIssueSnapshot) => {
+            vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.keepRemoteMirrorIssue`, async (issue: MirrorSyncIssueSnapshot | {snapshot?: MirrorSyncIssueSnapshot}) => {
                 await this.mirrorSyncPanel.keepRemoteIssue(issue);
             }),
             vscode.commands.registerCommand(`${ROOT_NAME}.collaboration.copySelectionSnapshotPath`, async () => {
