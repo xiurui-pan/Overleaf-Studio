@@ -318,6 +318,8 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
     private reviewThreads: {[threadId: string]: CommentThreadSchema} = {};
     private initialized = false;
     private unsupportedReason?: string;
+    private initializeTask?: Promise<void>;
+    private queuedForcedInitialize = false;
     private reloadTask?: NodeJS.Timeout;
     private pollTask?: NodeJS.Timeout;
     private persistAnchorSnapshotsTask?: NodeJS.Timeout;
@@ -356,6 +358,21 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
         this.reviewView = vscode.window.createTreeView(`${ROOT_NAME}.reviewThreads`, {
             treeDataProvider: this,
             showCollapseAll: true,
+        });
+        this.reviewView.onDidChangeVisibility((event) => {
+            if (!event.visible) {
+                return;
+            }
+
+            // Force the tree to re-query when the pane becomes visible again.
+            this.refreshTree();
+            if (!this.initialized || this.unsupportedReason) {
+                void this.initialize(Boolean(this.unsupportedReason));
+                return;
+            }
+
+            this.scheduleDecorationRefresh(0);
+            this.scheduleSelectionSync(vscode.window.activeTextEditor, false, 0);
         });
 
         this.hydrateAnchorSnapshots();
@@ -602,6 +619,28 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
     }
 
     private async initialize(force: boolean = false) {
+        if (this.initializeTask) {
+            if (force) {
+                this.queuedForcedInitialize = true;
+            }
+            return await this.initializeTask;
+        }
+
+        const task = this.runInitialize(force)
+            .finally(() => {
+                if (this.initializeTask === task) {
+                    this.initializeTask = undefined;
+                }
+                if (this.queuedForcedInitialize) {
+                    this.queuedForcedInitialize = false;
+                    void this.initialize(true);
+                }
+            });
+        this.initializeTask = task;
+        return await task;
+    }
+
+    private async runInitialize(force: boolean = false) {
         if (this.initialized && !force) {
             await this.runDecorationRefresh();
             return;
@@ -726,6 +765,9 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
 
     getChildren(element?: ReviewTreeItem): Thenable<ReviewTreeItem[]> {
         if (!this.initialized) {
+            if (!this.initializeTask) {
+                void this.initialize();
+            }
             return Promise.resolve([new ReviewStatusItem(vscode.l10n.t('Loading review threads...'))]);
         }
 

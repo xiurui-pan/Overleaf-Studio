@@ -18,6 +18,7 @@ const COOKIE_HEADER = process.env.OVERLEAF_COOKIE_HEADER;
 const REVIEW_HOST_PORT = Number(process.env.REVIEW_HOST_PORT || '43187');
 const EXTENSION_ROOT = process.env.REVIEW_EXTENSION_ROOT || path.resolve(__dirname, '..', '..');
 const SYNTHETIC_ONLY = process.env.REVIEW_SYNTHETIC_ONLY === '1';
+const SKIP_FORCE_REVIEW_INIT = process.env.REVIEW_HOST_SKIP_FORCE_INIT === '1';
 
 let server;
 let harness;
@@ -381,6 +382,20 @@ function getSelectionInfo() {
             line: editor.selection.end.line,
             character: editor.selection.end.character,
         },
+    };
+}
+
+function getReviewPanelDiagnostics() {
+    const panel = harness.reviewPanel;
+    return {
+        initialized: Boolean(panel.initialized),
+        initializeInFlight: Boolean(panel.initializeTask),
+        unsupportedReason: panel.unsupportedReason,
+        treeVisible: Boolean(panel.reviewView?.visible),
+        rootItemCount: Array.isArray(panel.rootItems) ? panel.rootItems.length : 0,
+        recordDocCount: Object.keys(panel.reviewRecords || {}).length,
+        reviewThreadCount: Object.keys(panel.reviewThreads || {}).length,
+        activeReviewDocId: panel.activeReviewDocId,
     };
 }
 
@@ -1008,7 +1023,7 @@ async function serializeTree(provider, itemsPromise) {
 
 async function getTreeSnapshot() {
     return {
-        unsupportedReason: harness.reviewPanel.unsupportedReason,
+        ...getReviewPanelDiagnostics(),
         tree: await serializeTree(harness.reviewPanel, harness.reviewPanel.getChildren()),
     };
 }
@@ -1124,13 +1139,15 @@ async function activateHarness() {
         throw new Error('Review panel provider did not initialize');
     }
 
-    await reviewPanel.initialize(true);
-    await waitFor(() => {
-        if (reviewPanel.unsupportedReason) {
-            throw new Error(reviewPanel.unsupportedReason);
-        }
-        return Object.keys(reviewPanel.reviewRecords || {}).length > 0 ? true : undefined;
-    }, 'review data to load');
+    if (!SKIP_FORCE_REVIEW_INIT) {
+        await reviewPanel.initialize(true);
+        await waitFor(() => {
+            if (reviewPanel.unsupportedReason) {
+                throw new Error(reviewPanel.unsupportedReason);
+            }
+            return Object.keys(reviewPanel.reviewRecords || {}).length > 0 ? true : undefined;
+        }, 'review data to load');
+    }
 
     return {
         api,
@@ -1171,6 +1188,10 @@ async function invokeAction(action, payload = {}) {
         case 'listFiles':
             return { files: listProjectFiles() };
         case 'treeSnapshot':
+            return getTreeSnapshot();
+        case 'focusReviewView':
+            await vscode.commands.executeCommand(`${ROOT_NAME}.reviewThreads.focus`);
+            await sleep(250);
             return getTreeSnapshot();
         case 'openDoc': {
             const resolved = harness.vfs._resolveById(payload.docId);
