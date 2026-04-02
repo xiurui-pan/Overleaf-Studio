@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const os = require('os');
@@ -76,6 +77,10 @@ function isAutoSyncArtifactName(name) {
 
 function isAutoSyncArtifactRemotePath(remotePath) {
     return remotePath === '/codex-debug-switch.tex' || remotePath.startsWith('/codex-auto-');
+}
+
+function sha256(content) {
+    return crypto.createHash('sha256').update(content).digest('hex');
 }
 
 function stripAutoSyncMarkers(content) {
@@ -599,9 +604,18 @@ async function main() {
     let renameDestFileName;
     let renameDestRemotePath;
     let renameDestPath;
-    let blockedBinaryFileName;
-    let blockedBinaryRemotePath;
-    let blockedBinaryPath;
+    let autoBinaryFileName;
+    let autoBinaryRemotePath;
+    let autoBinaryPath;
+    let autoBinaryRenamedFileName;
+    let autoBinaryRenamedRemotePath;
+    let autoBinaryRenamedPath;
+    let remoteBinaryFileName;
+    let remoteBinaryRemotePath;
+    let remoteBinaryPath;
+    let remoteBinaryRenamedFileName;
+    let remoteBinaryRenamedRemotePath;
+    let remoteBinaryRenamedPath;
 
     const cleanup = async () => {
         try {
@@ -625,9 +639,16 @@ async function main() {
             if (renameDestRemotePath) {
                 await invokeHost('deleteRemoteTextFile', { remotePath: renameDestRemotePath }).catch(() => undefined);
             }
-            if (blockedBinaryPath && fs.existsSync(blockedBinaryPath)) {
-                fs.unlinkSync(blockedBinaryPath);
-                await sleep(1500);
+            for (const binaryPath of [autoBinaryPath, autoBinaryRenamedPath, remoteBinaryPath, remoteBinaryRenamedPath]) {
+                if (binaryPath && fs.existsSync(binaryPath)) {
+                    fs.unlinkSync(binaryPath);
+                    await sleep(1000);
+                }
+            }
+            for (const remotePath of [autoBinaryRemotePath, autoBinaryRenamedRemotePath, remoteBinaryRemotePath, remoteBinaryRenamedRemotePath]) {
+                if (remotePath) {
+                    await invokeHost('deleteRemotePath', { remotePath }).catch(() => undefined);
+                }
             }
             if (exportRoot && cvPath && originalCvContent !== undefined) {
                 fs.writeFileSync(cvPath, originalCvContent, 'utf8');
@@ -947,28 +968,144 @@ async function main() {
         );
         assertCondition(!unsafeBrowserState.fileVisible, 'Unsafe auto-sync file should not be pushed to Overleaf automatically');
 
-        blockedBinaryFileName = `codex-auto-binary-${stamp}.png`;
-        blockedBinaryRemotePath = `/${blockedBinaryFileName}`;
-        blockedBinaryPath = path.join(exportRoot, blockedBinaryFileName);
-        fs.writeFileSync(blockedBinaryPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]));
-        await sleep(5000);
-        const blockedBinaryBrowserState = await waitForBrowserState(
-            () => browserFileState(blockedBinaryFileName, false),
-            (state) => !state.fileVisible,
-            'blocked binary auto-sync file remains local only',
-            30000,
-        );
-        assertCondition(!blockedBinaryBrowserState.fileVisible, 'Binary auto-sync file should not be pushed to Overleaf automatically');
-        const blockedBinaryPanel = await invokeHost('mirrorSyncPanelSnapshot');
-        const blockedBinaryFile = (blockedBinaryPanel.snapshot?.files || []).find((file) => file.remotePath === blockedBinaryRemotePath);
+        autoBinaryFileName = `codex-auto-binary-${stamp}.png`;
+        autoBinaryRemotePath = `/${autoBinaryFileName}`;
+        autoBinaryPath = path.join(exportRoot, autoBinaryFileName);
+        const autoBinaryV1 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02, 0x03, 0x04]);
+        const autoBinaryV2 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xaa, 0xbb, 0xcc, 0xdd]);
+        fs.writeFileSync(autoBinaryPath, autoBinaryV1);
+        await invokeHost('waitForAutoSyncIdle', { timeoutMs: 60000 });
+        const autoBinaryRemoteV1 = await invokeHost('readRemoteFileMetadata', { remotePath: autoBinaryRemotePath });
         assertCondition(
-            blockedBinaryFile &&
-            blockedBinaryFile.targets.length === 1 &&
-            blockedBinaryFile.targets[0].target.kind === 'create',
-            'Mirror Sync panel did not keep the blocked binary upload available for reviewed sync',
+            autoBinaryRemoteV1.byteLength === autoBinaryV1.length &&
+            autoBinaryRemoteV1.sha256 === sha256(autoBinaryV1),
+            'Binary auto sync did not upload the new local binary file',
         );
-        fs.unlinkSync(blockedBinaryPath);
-        blockedBinaryPath = undefined;
+        const autoBinaryCreateBrowserState = await waitForBrowserState(
+            () => browserFileState(autoBinaryFileName, false),
+            (state) => state.fileVisible,
+            'auto binary file creation in browser',
+            60000,
+        );
+        assertCondition(autoBinaryCreateBrowserState.fileVisible, 'Browser file tree did not show the auto-synced binary upload');
+        let autoBinaryPanel = await invokeHost('mirrorSyncPanelSnapshot');
+        assertCondition(
+            !(autoBinaryPanel.snapshot?.files || []).some((file) => file.remotePath === autoBinaryRemotePath),
+            'Mirror Sync panel should not keep a locally auto-synced binary upload pending',
+        );
+
+        fs.writeFileSync(autoBinaryPath, autoBinaryV2);
+        await invokeHost('waitForAutoSyncIdle', { timeoutMs: 60000 });
+        const autoBinaryRemoteV2 = await invokeHost('readRemoteFileMetadata', { remotePath: autoBinaryRemotePath });
+        assertCondition(
+            autoBinaryRemoteV2.byteLength === autoBinaryV2.length &&
+            autoBinaryRemoteV2.sha256 === sha256(autoBinaryV2),
+            'Binary auto sync did not replace the uploaded binary content',
+        );
+
+        autoBinaryRenamedFileName = `codex-auto-binary-renamed-${stamp}.png`;
+        autoBinaryRenamedRemotePath = `/${autoBinaryRenamedFileName}`;
+        autoBinaryRenamedPath = path.join(exportRoot, autoBinaryRenamedFileName);
+        fs.renameSync(autoBinaryPath, autoBinaryRenamedPath);
+        autoBinaryPath = undefined;
+        await invokeHost('waitForAutoSyncIdle', { timeoutMs: 60000 });
+        const autoBinaryRenameBrowserState = await waitForBrowserState(
+            () => browserFileState(autoBinaryRenamedFileName, false),
+            (state) => state.fileVisible,
+            'auto binary rename in browser',
+            60000,
+        );
+        assertCondition(autoBinaryRenameBrowserState.fileVisible, 'Browser file tree did not show the renamed binary upload');
+        const autoBinaryRenameSourceState = await waitForBrowserState(
+            () => browserFileState(autoBinaryFileName, false),
+            (state) => !state.fileVisible,
+            'auto binary rename source removed in browser',
+            60000,
+        );
+        assertCondition(!autoBinaryRenameSourceState.fileVisible, 'Browser file tree still shows the old binary path after auto rename');
+
+        fs.unlinkSync(autoBinaryRenamedPath);
+        autoBinaryRenamedPath = undefined;
+        await invokeHost('waitForAutoSyncIdle', { timeoutMs: 60000 });
+        const autoBinaryDeleteBrowserState = await waitForBrowserState(
+            () => browserFileState(autoBinaryRenamedFileName, false),
+            (state) => !state.fileVisible,
+            'auto binary deletion in browser',
+            60000,
+        );
+        assertCondition(!autoBinaryDeleteBrowserState.fileVisible, 'Browser file tree still shows the deleted binary upload after auto sync');
+
+        remoteBinaryFileName = `codex-auto-remote-binary-${stamp}.png`;
+        remoteBinaryRemotePath = `/${remoteBinaryFileName}`;
+        remoteBinaryPath = path.join(exportRoot, remoteBinaryFileName);
+        const remoteBinaryV1 = [0x89, 0x50, 0x4e, 0x47, 0x10, 0x11, 0x12, 0x13];
+        const remoteBinaryV2 = [0x89, 0x50, 0x4e, 0x47, 0x20, 0x21, 0x22, 0x23];
+        await invokeHost('writeRemoteBinaryFile', { remotePath: remoteBinaryRemotePath, bytes: remoteBinaryV1 });
+        await invokeHost('waitForAutoSyncIdle', { timeoutMs: 60000 });
+        assertCondition(fs.existsSync(remoteBinaryPath), 'Remote binary create did not appear in the local mirror');
+        assertCondition(sha256(fs.readFileSync(remoteBinaryPath)) === sha256(Buffer.from(remoteBinaryV1)), 'Remote binary create did not preserve the expected bytes locally');
+        const remoteBinaryCreateBrowserState = await waitForBrowserState(
+            () => browserFileState(remoteBinaryFileName, false),
+            (state) => state.fileVisible,
+            'remote binary create visible in browser',
+            60000,
+        );
+        assertCondition(remoteBinaryCreateBrowserState.fileVisible, 'Browser file tree did not show the remotely created binary file');
+
+        await invokeHost('writeRemoteBinaryFile', { remotePath: remoteBinaryRemotePath, bytes: remoteBinaryV2 });
+        await invokeHost('waitForAutoSyncIdle', { timeoutMs: 60000 });
+        assertCondition(sha256(fs.readFileSync(remoteBinaryPath)) === sha256(Buffer.from(remoteBinaryV2)), 'Remote binary update did not overwrite the local mirror bytes');
+
+        remoteBinaryRenamedFileName = `codex-auto-remote-binary-renamed-${stamp}.png`;
+        remoteBinaryRenamedRemotePath = `/${remoteBinaryRenamedFileName}`;
+        remoteBinaryRenamedPath = path.join(exportRoot, remoteBinaryRenamedFileName);
+        await invokeHost('renameRemotePath', { fromRemotePath: remoteBinaryRemotePath, toRemotePath: remoteBinaryRenamedRemotePath });
+        await invokeHost('waitForAutoSyncIdle', { timeoutMs: 60000 });
+        assertCondition(fs.existsSync(remoteBinaryRenamedPath), 'Remote binary rename did not move the local mirror file');
+        assertCondition(!fs.existsSync(remoteBinaryPath), 'Remote binary rename left the old local mirror path behind');
+        const remoteBinaryRenameBrowserState = await waitForBrowserState(
+            () => browserFileState(remoteBinaryRenamedFileName, false),
+            (state) => state.fileVisible,
+            'remote binary rename visible in browser',
+            60000,
+        );
+        assertCondition(remoteBinaryRenameBrowserState.fileVisible, 'Browser file tree did not show the renamed remote binary file');
+
+        await invokeHost('deleteRemotePath', { remotePath: remoteBinaryRenamedRemotePath });
+        await invokeHost('waitForAutoSyncIdle', { timeoutMs: 60000 });
+        assertCondition(!fs.existsSync(remoteBinaryRenamedPath), 'Remote binary delete did not remove the local mirror file');
+        const remoteBinaryDeleteBrowserState = await waitForBrowserState(
+            () => browserFileState(remoteBinaryRenamedFileName, false),
+            (state) => !state.fileVisible,
+            'remote binary delete reflected in browser',
+            60000,
+        );
+        assertCondition(!remoteBinaryDeleteBrowserState.fileVisible, 'Browser file tree still shows the deleted remote binary file');
+
+        autoBinaryFileName = `codex-auto-binary-conflict-${stamp}.png`;
+        autoBinaryRemotePath = `/${autoBinaryFileName}`;
+        autoBinaryPath = path.join(exportRoot, autoBinaryFileName);
+        const binaryConflictRemote = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x30, 0x31, 0x32, 0x33]);
+        const binaryConflictLocal = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x40, 0x41, 0x42, 0x43]);
+        await invokeHost('writeRemoteBinaryFile', { remotePath: autoBinaryRemotePath, bytes: Array.from(binaryConflictRemote) });
+        await invokeHost('waitForAutoSyncIdle', { timeoutMs: 60000 });
+        fs.writeFileSync(autoBinaryPath, binaryConflictLocal);
+        const futureTime = new Date(Date.now() + 2000);
+        fs.utimesSync(autoBinaryPath, futureTime, futureTime);
+        await invokeHost('waitForAutoSyncIdle', { timeoutMs: 60000 });
+        const binaryConflictRemoteMetadata = await invokeHost('readRemoteFileMetadata', { remotePath: autoBinaryRemotePath });
+        assertCondition(
+            binaryConflictRemoteMetadata.sha256 === sha256(binaryConflictLocal),
+            'Binary conflict resolution should prefer the newer local file when its mtime is newer',
+        );
+        autoBinaryPanel = await invokeHost('mirrorSyncPanelSnapshot');
+        assertCondition(
+            !(autoBinaryPanel.snapshot?.files || []).some((file) => file.remotePath === autoBinaryRemotePath),
+            'Binary conflict resolution should not leave the path pending in Mirror Sync review',
+        );
+        fs.unlinkSync(autoBinaryPath);
+        autoBinaryPath = undefined;
+        await invokeHost('waitForAutoSyncIdle', { timeoutMs: 60000 });
 
         const outputDir = path.join(repoRoot, 'output', 'review-smoke');
         fs.mkdirSync(outputDir, { recursive: true });
@@ -987,7 +1124,10 @@ async function main() {
             renameMarker,
             unsafeReviewWarning: unsafePromptResult.warning,
             unsafeReviewAction: unsafePromptResult.actions,
-            blockedBinaryFileName,
+            autoBinaryFileName,
+            autoBinaryRenamedFileName,
+            remoteBinaryFileName,
+            remoteBinaryRenamedFileName,
             reviewThreadId: baselineThread.threadId,
             reviewQuotedText: baselineThread.quotedText,
             status: 'passed',

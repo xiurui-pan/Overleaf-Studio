@@ -542,7 +542,7 @@ async function main() {
             bridgeMetadata.exportMetadata.binaryPolicy.renameExistingBinary === true &&
             bridgeMetadata.exportMetadata.binaryPolicy.createBinary === true &&
             bridgeMetadata.exportMetadata.binaryPolicy.overwriteBinary === true &&
-            bridgeMetadata.exportMetadata.binaryPolicy.autoSyncBinary === false,
+            bridgeMetadata.exportMetadata.binaryPolicy.autoSyncBinary === true,
             'Bridge metadata is missing the binary sync policy',
         );
         assertCondition(

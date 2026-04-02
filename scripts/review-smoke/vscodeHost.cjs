@@ -1418,6 +1418,57 @@ async function invokeAction(action, payload = {}) {
                 docs: listProjectDocs(),
             };
         }
+        case 'writeRemoteBinaryFile': {
+            const remotePath = payload.remotePath;
+            if (!remotePath) {
+                throw new Error('remotePath is required');
+            }
+            const bytes = Array.isArray(payload.bytes) ? payload.bytes : [];
+            const uri = harness.vfs.pathToUri(...remotePath.split('/').filter(Boolean));
+            const encoded = Uint8Array.from(bytes);
+            let exists = true;
+            try {
+                await vscode.workspace.fs.stat(uri);
+            } catch {
+                exists = false;
+            }
+            const segments = remotePath.split('/').filter(Boolean);
+            if (segments.length > 1) {
+                await vscode.workspace.fs.createDirectory(harness.vfs.pathToUri(...segments.slice(0, -1)));
+            }
+            if (exists) {
+                try {
+                    await vscode.workspace.fs.delete(uri, { recursive: false, useTrash: false });
+                } catch {
+                    // Continue with a fresh upload when the old file is already gone.
+                }
+            }
+            await harness.vfs.writeFile(uri, encoded, true, false);
+            await sleep(500);
+            return {
+                docs: listProjectDocs(),
+                files: listProjectFiles(),
+            };
+        }
+        case 'renameRemotePath': {
+            const fromRemotePath = payload.fromRemotePath;
+            const toRemotePath = payload.toRemotePath;
+            if (!fromRemotePath || !toRemotePath) {
+                throw new Error('fromRemotePath and toRemotePath are required');
+            }
+            const fromUri = harness.vfs.pathToUri(...fromRemotePath.split('/').filter(Boolean));
+            const toSegments = toRemotePath.split('/').filter(Boolean);
+            if (toSegments.length > 1) {
+                await vscode.workspace.fs.createDirectory(harness.vfs.pathToUri(...toSegments.slice(0, -1)));
+            }
+            const toUri = harness.vfs.pathToUri(...toSegments);
+            await vscode.workspace.fs.rename(fromUri, toUri, { overwrite: false });
+            await sleep(500);
+            return {
+                docs: listProjectDocs(),
+                files: listProjectFiles(),
+            };
+        }
         case 'deleteRemoteTextFile': {
             const remotePath = payload.remotePath;
             if (!remotePath) {

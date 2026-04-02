@@ -49,6 +49,7 @@ type RemoteProjectFile = {
     remotePath: string,
     content: Uint8Array,
     entityType: 'doc' | 'file',
+    modifiedAt?: number,
 };
 
 type SyncManifestEntry = {
@@ -56,6 +57,7 @@ type SyncManifestEntry = {
     entityType: 'doc' | 'file',
     text: boolean,
     hash: string,
+    modifiedAt?: number,
 };
 
 type SyncManifest = {
@@ -71,6 +73,7 @@ type LocalMirrorFile = {
     remotePath: string,
     content: Uint8Array,
     isText: boolean,
+    modifiedAt?: number,
 };
 
 type SyncIssue = {
@@ -242,6 +245,17 @@ type BridgeMetadata = {
     reviewSnapshot: BridgeReviewSnapshot,
 };
 
+function parseTimestampNumber(value?: string | number) {
+    if (typeof value === 'number') {
+        return Number.isFinite(value) ? value : undefined;
+    }
+    if (typeof value !== 'string' || value.length === 0) {
+        return undefined;
+    }
+    const timestamp = Date.parse(value);
+    return Number.isNaN(timestamp) ? undefined : timestamp;
+}
+
 type BridgeReviewSnapshot = {
     formatVersion: 1,
     bridgePath: string,
@@ -360,6 +374,9 @@ export class CodexBridgeProvider {
     private autoSyncQueueRunning = false;
     private pendingAutoPush = false;
     private pendingRemotePull = false;
+    private readonly recentLocalDeletionTimestamps = new Map<string, number>();
+    private readonly recentRemoteMutationTimestamps = new Map<string, number>();
+    private readonly recentRemoteDeletionTimestamps = new Map<string, number>();
     private mutedLocalMirrorUntil = 0;
     private mutedRemoteUntil = 0;
     private lastAutoSyncWarning?: string;
@@ -870,7 +887,7 @@ export class CodexBridgeProvider {
                 renameExistingBinary: true,
                 createBinary: true,
                 overwriteBinary: true,
-                autoSyncBinary: false,
+                autoSyncBinary: true,
             },
             snapshotDirectories: {
                 files: vscode.Uri.joinPath(bridgeRoot, 'files').fsPath,
@@ -1268,10 +1285,7 @@ export class CodexBridgeProvider {
         const issues: SyncIssue[] = [];
         for (const update of updates) {
             if (update.entityType !== 'doc' || !update.isText) {
-                issues.push({
-                    remotePath: update.remotePath,
-                    reason: vscode.l10n.t('Uploaded files still require reviewed sync before they can overwrite Overleaf.'),
-                });
+                safeUpdates.push(update);
                 continue;
             }
 
@@ -1386,18 +1400,16 @@ export class CodexBridgeProvider {
         const reviewProtectedDeletes = await this.getReviewProtectedDeletes(plan.deletes);
         const {safeUpdates, issues: anchorIssues} = await this.getUnsafeReviewAnchorUpdates(plan.updates, reviewData);
         const blockedDeletePaths = new Set(reviewProtectedDeletes.map((deletion) => deletion.remotePath));
-        const autoCreates = plan.creates.filter((create) => create.entityType === 'doc' && create.isText);
-        const blockedCreates = plan.creates.filter((create) => create.entityType !== 'doc' || !create.isText);
 
         return {
             autoPlan: {
                 ...plan,
                 updates: safeUpdates,
-                creates: autoCreates,
+                creates: plan.creates,
                 deletes: plan.deletes.filter((deletion) => !blockedDeletePaths.has(deletion.remotePath)),
             },
             blockedPlan: {
-                creates: blockedCreates,
+                creates: [],
                 renames: [],
                 deletes: reviewProtectedDeletes,
                 conflicts: plan.conflicts,
@@ -1499,10 +1511,14 @@ export class CodexBridgeProvider {
         }
         const exportRoot = ensured.rootUri;
         this.logAutoSyncDebug(`enableAutoSync: watching ${exportRoot.fsPath}`);
-        const scheduleLocalPush = (uri?: vscode.Uri) => {
+        const scheduleLocalPush = (uri?: vscode.Uri, eventKind: 'change' | 'create' | 'delete' = 'change') => {
+            const remotePath = this.getRemotePathFromMirrorUri(exportRoot, uri);
             const candidatePath = uri ? path.basename(uri.fsPath || uri.path) : '';
-            if (candidatePath && this.isIgnoredMirrorMetadataPath(candidatePath)) {
+            if ((candidatePath && this.isIgnoredMirrorMetadataPath(candidatePath)) || (remotePath && this.isIgnoredMirrorMetadataRemotePath(remotePath))) {
                 return;
+            }
+            if (remotePath && eventKind === 'delete') {
+                this.recordLocalMirrorDeletion(remotePath);
             }
             if (this.areLocalMirrorEventsMuted()) {
                 this.scheduleDeferredAutoPushAfterMute();
@@ -1522,7 +1538,13 @@ export class CodexBridgeProvider {
         const remoteWatcher = vscode.workspace.createFileSystemWatcher(
             new vscode.RelativePattern(this.vfs.origin, '**'),
         );
-        const scheduleRemoteRefresh = (uri: vscode.Uri) => {
+        const scheduleRemoteRefresh = (uri: vscode.Uri, eventKind: 'change' | 'create' | 'delete' = 'change') => {
+            const remotePath = this.getRemotePathFromAutoSyncUri(uri);
+            if (eventKind === 'delete') {
+                this.recordRemoteDeletion(remotePath);
+            } else {
+                this.recordRemoteMutation(remotePath);
+            }
             if (this.areRemoteEventsMuted() || this.isIgnoredRemoteAutoSyncUri(uri)) {
                 return;
             }
@@ -1531,13 +1553,13 @@ export class CodexBridgeProvider {
         this.autoSyncDisposables.push(
             new vscode.Disposable(() => localWatcher.close()),
             localFileWatcher,
-            localFileWatcher.onDidChange((uri) => scheduleLocalPush(uri)),
-            localFileWatcher.onDidCreate((uri) => scheduleLocalPush(uri)),
-            localFileWatcher.onDidDelete((uri) => scheduleLocalPush(uri)),
+            localFileWatcher.onDidChange((uri) => scheduleLocalPush(uri, 'change')),
+            localFileWatcher.onDidCreate((uri) => scheduleLocalPush(uri, 'create')),
+            localFileWatcher.onDidDelete((uri) => scheduleLocalPush(uri, 'delete')),
             remoteWatcher,
-            remoteWatcher.onDidChange((uri) => scheduleRemoteRefresh(uri)),
-            remoteWatcher.onDidCreate((uri) => scheduleRemoteRefresh(uri)),
-            remoteWatcher.onDidDelete((uri) => scheduleRemoteRefresh(uri)),
+            remoteWatcher.onDidChange((uri) => scheduleRemoteRefresh(uri, 'change')),
+            remoteWatcher.onDidCreate((uri) => scheduleRemoteRefresh(uri, 'create')),
+            remoteWatcher.onDidDelete((uri) => scheduleRemoteRefresh(uri, 'delete')),
         );
 
         // Reconcile remote changes first, then any local mirror edits that happened while the extension was closed.
@@ -1601,12 +1623,7 @@ export class CodexBridgeProvider {
     }
 
     private isIgnoredRemoteAutoSyncUri(uri: vscode.Uri) {
-        if (uri.scheme !== ROOT_NAME) {
-            return true;
-        }
-        const originPath = this.vfs.origin.path.endsWith('/') ? this.vfs.origin.path : `${this.vfs.origin.path}/`;
-        const relativePath = uri.path.startsWith(originPath) ? uri.path.slice(originPath.length) : uri.path.replace(/^\//, '');
-        return relativePath === OUTPUT_FOLDER_NAME || relativePath.startsWith(`${OUTPUT_FOLDER_NAME}/`);
+        return !this.getRemotePathFromAutoSyncUri(uri);
     }
 
     async waitForAutoSyncIdle(timeoutMs: number = 30000) {
@@ -1727,7 +1744,14 @@ export class CodexBridgeProvider {
     private sanitizeSyncManifest(manifest: SyncManifest) {
         return {
             ...manifest,
-            files: manifest.files.filter((entry) => !this.isIgnoredMirrorMetadataRemotePath(entry.remotePath)),
+            files: manifest.files
+                .filter((entry) => !this.isIgnoredMirrorMetadataRemotePath(entry.remotePath))
+                .map((entry) => ({
+                    ...entry,
+                    modifiedAt: typeof entry.modifiedAt === 'number' && Number.isFinite(entry.modifiedAt) ?
+                        entry.modifiedAt :
+                        undefined,
+                })),
         } satisfies SyncManifest;
     }
 
@@ -1741,6 +1765,85 @@ export class CodexBridgeProvider {
 
     private relativePathToRemotePath(relativePath: string) {
         return `/${relativePath.split(path.sep).join('/')}`;
+    }
+
+    private isBinarySyncEntity(entityType: 'doc' | 'file', text: boolean) {
+        return entityType === 'file' && !text;
+    }
+
+    private getManifestUpdatedAt(manifest: SyncManifest) {
+        return parseTimestampNumber(manifest.updatedAt) || 0;
+    }
+
+    private getBinaryComparisonTimestamp(value: number | undefined, fallback: number) {
+        return Number.isFinite(value) ? (value as number) : fallback;
+    }
+
+    private shouldPreferLocalBinaryVersion(
+        localTimestamp: number | undefined,
+        remoteTimestamp: number | undefined,
+        fallbackTimestamp: number,
+        preferLocalOnTie: boolean = true,
+    ) {
+        const resolvedLocal = this.getBinaryComparisonTimestamp(localTimestamp, fallbackTimestamp);
+        const resolvedRemote = this.getBinaryComparisonTimestamp(remoteTimestamp, fallbackTimestamp);
+        if (resolvedLocal === resolvedRemote) {
+            return preferLocalOnTie;
+        }
+        return resolvedLocal > resolvedRemote;
+    }
+
+    private getRemotePathFromMirrorUri(exportRoot: vscode.Uri, uri?: vscode.Uri) {
+        if (!uri || uri.scheme !== 'file') {
+            return undefined;
+        }
+
+        const relativePath = path.relative(exportRoot.fsPath, uri.fsPath);
+        if (!relativePath || relativePath.startsWith('..')) {
+            return undefined;
+        }
+
+        if (this.isIgnoredMirrorMetadataPath(relativePath)) {
+            return undefined;
+        }
+
+        return this.relativePathToRemotePath(relativePath);
+    }
+
+    private getRemotePathFromAutoSyncUri(uri?: vscode.Uri) {
+        if (!uri || uri.scheme !== ROOT_NAME) {
+            return undefined;
+        }
+        const originPath = this.vfs.origin.path.endsWith('/') ? this.vfs.origin.path : `${this.vfs.origin.path}/`;
+        const relativePath = uri.path.startsWith(originPath) ? uri.path.slice(originPath.length) : uri.path.replace(/^\//, '');
+        if (!relativePath || relativePath === OUTPUT_FOLDER_NAME || relativePath.startsWith(`${OUTPUT_FOLDER_NAME}/`)) {
+            return undefined;
+        }
+        return `/${relativePath.replace(/\\/g, '/')}`;
+    }
+
+    private recordLocalMirrorDeletion(remotePath?: string) {
+        if (!remotePath) {
+            return;
+        }
+        this.recentLocalDeletionTimestamps.set(remotePath, Date.now());
+    }
+
+    private recordRemoteMutation(remotePath?: string) {
+        if (!remotePath) {
+            return;
+        }
+        const now = Date.now();
+        this.recentRemoteMutationTimestamps.set(remotePath, now);
+        this.recentRemoteDeletionTimestamps.delete(remotePath);
+    }
+
+    private recordRemoteDeletion(remotePath?: string) {
+        if (!remotePath) {
+            return;
+        }
+        this.recentRemoteDeletionTimestamps.set(remotePath, Date.now());
+        this.recentRemoteMutationTimestamps.delete(remotePath);
     }
 
     private normalizeMirrorSyncTarget(
@@ -1905,7 +2008,17 @@ export class CodexBridgeProvider {
                 for (const entry of entries) {
                     const remotePath = entry.path;
                     const content = await this.readRemoteFile(remotePath);
-                    files.push({remotePath, content, entityType: entry.entity._type as 'doc' | 'file'});
+                    const fileEntity = entry.entity as { _type?: 'doc' | 'file', created?: string } | undefined;
+                    const createdAt = parseTimestampNumber(fileEntity?.created);
+                    const observedAt = this.recentRemoteMutationTimestamps.get(remotePath);
+                    files.push({
+                        remotePath,
+                        content,
+                        entityType: entry.entity._type as 'doc' | 'file',
+                        modifiedAt: observedAt !== undefined && createdAt !== undefined ?
+                            Math.max(observedAt, createdAt) :
+                            observedAt ?? createdAt,
+                    });
                 }
 
                 return files;
@@ -1936,6 +2049,7 @@ export class CodexBridgeProvider {
                     entityType: entry.entityType,
                     text: this.isTextDocCandidate(entry.remotePath, entry.content),
                     hash: this.hashContent(entry.content, entry.entityType),
+                    modifiedAt: entry.modifiedAt,
                 }))
                 .sort((left, right) => left.remotePath.localeCompare(right.remotePath)),
         };
@@ -2057,10 +2171,12 @@ export class CodexBridgeProvider {
                 }
 
                 const content = await vscode.workspace.fs.readFile(childUri);
+                const stat = await vscode.workspace.fs.stat(childUri);
                 files.push({
                     remotePath: this.relativePathToRemotePath(relativePath),
                     content,
                     isText: this.isTextDocCandidate(relativePath, content),
+                    modifiedAt: stat.mtime,
                 });
             }
         }
@@ -2591,16 +2707,12 @@ export class CodexBridgeProvider {
         const writes: RemoteMirrorWrite[] = [];
         const deletedEntries: SyncManifestEntry[] = [];
         const conflicts: SyncIssue[] = [];
+        const manifestUpdatedAt = this.getManifestUpdatedAt(manifest);
 
         for (const remoteFile of remoteFiles) {
             const manifestEntry = nextManifestEntries.get(remoteFile.remotePath);
             const localFile = localByPath.get(remoteFile.remotePath);
-            const remoteEntry = {
-                remotePath: remoteFile.remotePath,
-                entityType: remoteFile.entityType,
-                text: this.isTextDocCandidate(remoteFile.remotePath, remoteFile.content),
-                hash: this.hashContent(remoteFile.content, remoteFile.entityType),
-            } satisfies SyncManifestEntry;
+            const remoteEntry = this.buildManifestEntryFromRemoteFile(remoteFile);
 
             if (!manifestEntry) {
                 if (!localFile) {
@@ -2616,6 +2728,24 @@ export class CodexBridgeProvider {
                 const localHash = this.hashContent(localFile.content, remoteFile.entityType);
                 if (localHash === remoteEntry.hash) {
                     nextManifestEntries.set(remoteFile.remotePath, remoteEntry);
+                    continue;
+                }
+
+                 if (this.isBinaryLocalFile(remoteFile.entityType, localFile) && this.isBinaryRemoteFile(remoteFile)) {
+                    const keepRemoteVersion = !this.shouldPreferLocalBinaryVersion(
+                        localFile.modifiedAt,
+                        remoteEntry.modifiedAt,
+                        manifestUpdatedAt,
+                        false,
+                    );
+                    if (keepRemoteVersion) {
+                        writes.push({
+                            remotePath: remoteFile.remotePath,
+                            content: remoteFile.content,
+                            entityType: remoteFile.entityType,
+                        });
+                        nextManifestEntries.set(remoteFile.remotePath, remoteEntry);
+                    }
                     continue;
                 }
 
@@ -2649,6 +2779,15 @@ export class CodexBridgeProvider {
             }
 
             if (!localFile) {
+                if (this.isBinaryManifestEntry(manifestEntry) && this.isBinaryRemoteFile(remoteFile)) {
+                    writes.push({
+                        remotePath: remoteFile.remotePath,
+                        content: remoteFile.content,
+                        entityType: remoteFile.entityType,
+                    });
+                    nextManifestEntries.set(remoteFile.remotePath, remoteEntry);
+                    continue;
+                }
                 conflicts.push({
                     remotePath: remoteFile.remotePath,
                     reason: vscode.l10n.t('Overleaf changed this file, but the local mirror deleted it.'),
@@ -2669,6 +2808,28 @@ export class CodexBridgeProvider {
                     entityType: remoteFile.entityType,
                 });
                 nextManifestEntries.set(remoteFile.remotePath, remoteEntry);
+                continue;
+            }
+
+            if (
+                this.isBinaryManifestEntry(manifestEntry) &&
+                this.isBinaryLocalFile(manifestEntry.entityType, localFile) &&
+                this.isBinaryRemoteFile(remoteFile)
+            ) {
+                const keepRemoteVersion = !this.shouldPreferLocalBinaryVersion(
+                    localFile.modifiedAt,
+                    remoteEntry.modifiedAt,
+                    manifestEntry.modifiedAt ?? manifestUpdatedAt,
+                    false,
+                );
+                if (keepRemoteVersion) {
+                    writes.push({
+                        remotePath: remoteFile.remotePath,
+                        content: remoteFile.content,
+                        entityType: remoteFile.entityType,
+                    });
+                    nextManifestEntries.set(remoteFile.remotePath, remoteEntry);
+                }
                 continue;
             }
 
@@ -2693,6 +2854,21 @@ export class CodexBridgeProvider {
             if (localHash === manifestEntry.hash || reconcileLocalOnlyChanges) {
                 deletedEntries.push(manifestEntry);
                 nextManifestEntries.delete(manifestEntry.remotePath);
+                continue;
+            }
+
+            if (this.isBinaryLocalFile(manifestEntry.entityType, localFile)) {
+                const remoteDeletedAt = this.recentRemoteDeletionTimestamps.get(manifestEntry.remotePath);
+                const keepRemoteDelete = !this.shouldPreferLocalBinaryVersion(
+                    localFile.modifiedAt,
+                    remoteDeletedAt,
+                    manifestEntry.modifiedAt ?? manifestUpdatedAt,
+                    false,
+                );
+                if (keepRemoteDelete) {
+                    deletedEntries.push(manifestEntry);
+                    nextManifestEntries.delete(manifestEntry.remotePath);
+                }
                 continue;
             }
 
@@ -2755,6 +2931,15 @@ export class CodexBridgeProvider {
             new TextEncoder().encode(JSON.stringify(plan.manifest, null, 2)),
         );
         await this.writeBridgeMetadata(exportRoot, plan.manifest);
+        for (const remotePath of [
+            ...plan.writes.map((item) => item.remotePath),
+            ...plan.deletes,
+            ...plan.renames.flatMap((item) => [item.fromRemotePath, item.toRemotePath]),
+        ]) {
+            this.recentLocalDeletionTimestamps.delete(remotePath);
+            this.recentRemoteDeletionTimestamps.delete(remotePath);
+            this.recentRemoteMutationTimestamps.delete(remotePath);
+        }
     }
 
     private async pullMirrorFromOverleaf() {
@@ -4013,7 +4198,7 @@ export class CodexBridgeProvider {
                 // New files and other non-safe edits can trigger several duplicate fs.watch events in a burst.
                 this.muteLocalMirrorEvents();
                 const warning = vscode.l10n.t(
-                    'Auto Sync only pushes safe in-place text edits. Review + Sync is still required for: {issues}',
+                    'Auto Sync applied every safe mirror change it could. Review + Sync is still required for: {issues}',
                     {issues: blockedMessage},
                 );
                 this.showAutoSyncReviewReminder(warning, this.getPendingReviewCount(blockedPlan));
@@ -4034,13 +4219,13 @@ export class CodexBridgeProvider {
 
         if (blockedMessage) {
             this.muteLocalMirrorEvents();
-            const warning = vscode.l10n.t('Auto Sync pushed the safe text edits, but some mirror changes still need Review + Sync: {issues}', {
+            const warning = vscode.l10n.t('Auto Sync applied the safe mirror changes, but some remaining changes still need Review + Sync: {issues}', {
                 issues: blockedMessage,
             });
             this.showAutoSyncReviewReminder(warning, this.getPendingReviewCount(blockedPlan));
         } else {
             this.rememberAutoSyncWarning(undefined);
-            this.setMirrorReadyStatus(vscode.l10n.t('Auto Sync pushed {count} safe mirror change(s).', {
+            this.setMirrorReadyStatus(vscode.l10n.t('Auto Sync applied {count} mirror change(s).', {
                 count: actionableCount,
             }));
         }
@@ -4063,12 +4248,38 @@ export class CodexBridgeProvider {
         return this.forcedLocalPaths.has(remotePath);
     }
 
+    private buildManifestEntryFromRemoteFile(remoteFile: RemoteProjectFile): SyncManifestEntry {
+        return {
+            remotePath: remoteFile.remotePath,
+            entityType: remoteFile.entityType,
+            text: this.isTextDocCandidate(remoteFile.remotePath, remoteFile.content),
+            hash: this.hashContent(remoteFile.content, remoteFile.entityType),
+            modifiedAt: remoteFile.modifiedAt,
+        };
+    }
+
+    private isBinaryManifestEntry(entry?: SyncManifestEntry) {
+        return Boolean(entry && this.isBinarySyncEntity(entry.entityType, entry.text));
+    }
+
+    private isBinaryRemoteFile(remoteFile?: RemoteProjectFile) {
+        return Boolean(
+            remoteFile &&
+            this.isBinarySyncEntity(remoteFile.entityType, this.isTextDocCandidate(remoteFile.remotePath, remoteFile.content)),
+        );
+    }
+
+    private isBinaryLocalFile(entityType: 'doc' | 'file', localFile?: LocalMirrorFile) {
+        return Boolean(localFile && this.isBinarySyncEntity(entityType, localFile.isText));
+    }
+
     private async buildProjectSyncPlan(exportRoot: vscode.Uri, manifest: SyncManifest) {
         const remoteFiles = await this.readProjectFiles();
         const localFiles = await this.listLocalMirrorFiles(exportRoot);
         const remoteByPath = new Map(remoteFiles.map((entry) => [entry.remotePath, entry]));
         const localByPath = new Map(localFiles.map((entry) => [entry.remotePath, entry]));
         const manifestByPath = new Map(manifest.files.map((entry) => [entry.remotePath, entry]));
+        const manifestUpdatedAt = this.getManifestUpdatedAt(manifest);
 
         const plan: ProjectSyncPlan = {
             updates: [],
@@ -4092,12 +4303,26 @@ export class CodexBridgeProvider {
                     continue;
                 }
 
-                const remoteHash = this.hashContent(remoteFile.content, remoteFile.entityType);
+                const remoteEntry = this.buildManifestEntryFromRemoteFile(remoteFile);
+                const remoteHash = remoteEntry.hash;
                 if (preferLocal) {
                     plan.deletes.push(manifestEntry);
                     continue;
                 }
                 if (remoteFile.entityType !== manifestEntry.entityType || remoteHash !== manifestEntry.hash) {
+                    if (this.isBinaryManifestEntry(manifestEntry) && this.isBinaryRemoteFile(remoteFile)) {
+                        const localDeletedAt = this.recentLocalDeletionTimestamps.get(manifestEntry.remotePath);
+                        const keepLocalDelete = this.shouldPreferLocalBinaryVersion(
+                            localDeletedAt,
+                            remoteEntry.modifiedAt,
+                            manifestEntry.modifiedAt ?? manifestUpdatedAt,
+                            false,
+                        );
+                        if (keepLocalDelete) {
+                            plan.deletes.push(manifestEntry);
+                        }
+                        continue;
+                    }
                     plan.conflicts.push({
                         remotePath: manifestEntry.remotePath,
                         reason: vscode.l10n.t('Deleted locally, but the Overleaf copy changed since export.'),
@@ -4122,12 +4347,16 @@ export class CodexBridgeProvider {
                         });
                         continue;
                     }
+                    if (this.isBinaryLocalFile(manifestEntry.entityType, localFile)) {
+                        continue;
+                    }
                     plan.stale.push({
                         remotePath: manifestEntry.remotePath,
                         reason: vscode.l10n.t('Unchanged locally, but the Overleaf copy is missing.'),
                     });
                 } else {
-                    const remoteHash = this.hashContent(remoteFile.content, remoteFile.entityType);
+                    const remoteEntry = this.buildManifestEntryFromRemoteFile(remoteFile);
+                    const remoteHash = remoteEntry.hash;
                     if (
                         preferLocal &&
                         remoteFile.entityType === manifestEntry.entityType &&
@@ -4140,7 +4369,15 @@ export class CodexBridgeProvider {
                             hash: this.hashContent(localFile.content, manifestEntry.entityType),
                             baseContent: this.getComparableContent(remoteFile.content, manifestEntry.entityType),
                             content: this.getComparableContent(localFile.content, manifestEntry.entityType),
-                        });
+                            });
+                        continue;
+                    }
+                    if (
+                        remoteFile.entityType === manifestEntry.entityType &&
+                        remoteHash !== manifestEntry.hash &&
+                        this.isBinaryManifestEntry(manifestEntry) &&
+                        this.isBinaryRemoteFile(remoteFile)
+                    ) {
                         continue;
                     }
                     if (remoteFile.entityType !== manifestEntry.entityType || remoteHash !== manifestEntry.hash) {
@@ -4163,6 +4400,23 @@ export class CodexBridgeProvider {
                     });
                     continue;
                 }
+                if (this.isBinaryLocalFile(manifestEntry.entityType, localFile)) {
+                    const remoteDeletedAt = this.recentRemoteDeletionTimestamps.get(manifestEntry.remotePath);
+                    const keepLocalVersion = this.shouldPreferLocalBinaryVersion(
+                        localFile.modifiedAt,
+                        remoteDeletedAt,
+                        manifestEntry.modifiedAt ?? manifestUpdatedAt,
+                    );
+                    if (keepLocalVersion) {
+                        plan.creates.push({
+                            ...localFile,
+                            entityType: manifestEntry.entityType,
+                            hash: this.hashContent(localFile.content, manifestEntry.entityType),
+                            content: this.getComparableContent(localFile.content, manifestEntry.entityType),
+                        });
+                    }
+                    continue;
+                }
                 plan.conflicts.push({
                     remotePath: manifestEntry.remotePath,
                     reason: vscode.l10n.t('Changed locally, but the Overleaf copy is missing.'),
@@ -4170,13 +4424,15 @@ export class CodexBridgeProvider {
                 continue;
             }
 
-            const remoteHash = this.hashContent(remoteFile.content, remoteFile.entityType);
+            const remoteEntry = this.buildManifestEntryFromRemoteFile(remoteFile);
+            const remoteHash = remoteEntry.hash;
             if (remoteFile.entityType === manifestEntry.entityType && remoteHash === localHash) {
                 plan.alreadyCurrent.push({
                     remotePath: manifestEntry.remotePath,
                     entityType: remoteFile.entityType,
                     text: this.isTextDocCandidate(manifestEntry.remotePath, remoteFile.content),
                     hash: localHash,
+                    modifiedAt: remoteEntry.modifiedAt ?? localFile.modifiedAt,
                 });
                 continue;
             }
@@ -4197,6 +4453,27 @@ export class CodexBridgeProvider {
             }
 
             if (remoteFile.entityType !== manifestEntry.entityType || remoteHash !== manifestEntry.hash) {
+                if (
+                    this.isBinaryManifestEntry(manifestEntry) &&
+                    this.isBinaryLocalFile(manifestEntry.entityType, localFile) &&
+                    this.isBinaryRemoteFile(remoteFile)
+                ) {
+                    const keepLocalVersion = this.shouldPreferLocalBinaryVersion(
+                        localFile.modifiedAt,
+                        remoteEntry.modifiedAt,
+                        manifestEntry.modifiedAt ?? manifestUpdatedAt,
+                    );
+                    if (keepLocalVersion) {
+                        plan.updates.push({
+                            ...localFile,
+                            entityType: manifestEntry.entityType,
+                            hash: localHash,
+                            baseContent: this.getComparableContent(remoteFile.content, manifestEntry.entityType),
+                            content: this.getComparableContent(localFile.content, manifestEntry.entityType),
+                        });
+                    }
+                    continue;
+                }
                 plan.conflicts.push({
                     remotePath: manifestEntry.remotePath,
                     reason: vscode.l10n.t('Both the mirror and Overleaf changed since export.'),
@@ -4228,7 +4505,8 @@ export class CodexBridgeProvider {
 
             const remoteFile = remoteByPath.get(localFile.remotePath);
             if (remoteFile) {
-                const remoteHash = this.hashContent(remoteFile.content, remoteFile.entityType);
+                const remoteEntry = this.buildManifestEntryFromRemoteFile(remoteFile);
+                const remoteHash = remoteEntry.hash;
                 const localHash = this.hashContent(localFile.content, remoteFile.entityType);
                 if (localHash === remoteHash) {
                     plan.alreadyCurrent.push({
@@ -4236,6 +4514,7 @@ export class CodexBridgeProvider {
                         entityType: remoteFile.entityType,
                         text: this.isTextDocCandidate(localFile.remotePath, remoteFile.content),
                         hash: localHash,
+                        modifiedAt: remoteEntry.modifiedAt ?? localFile.modifiedAt,
                     });
                     continue;
                 }
@@ -4248,6 +4527,24 @@ export class CodexBridgeProvider {
                         baseContent: this.getComparableContent(remoteFile.content, remoteFile.entityType),
                         content: this.getComparableContent(localFile.content, remoteFile.entityType),
                     });
+                    continue;
+                }
+
+                if (this.isBinaryLocalFile(remoteFile.entityType, localFile) && this.isBinaryRemoteFile(remoteFile)) {
+                    const keepLocalVersion = this.shouldPreferLocalBinaryVersion(
+                        localFile.modifiedAt,
+                        remoteEntry.modifiedAt,
+                        manifestUpdatedAt,
+                    );
+                    if (keepLocalVersion) {
+                        plan.updates.push({
+                            ...localFile,
+                            entityType: remoteFile.entityType,
+                            hash: this.hashContent(localFile.content, remoteFile.entityType),
+                            baseContent: this.getComparableContent(remoteFile.content, remoteFile.entityType),
+                            content: this.getComparableContent(localFile.content, remoteFile.entityType),
+                        });
+                    }
                     continue;
                 }
 
@@ -4349,6 +4646,7 @@ export class CodexBridgeProvider {
                 entityType: update.entityType,
                 text: update.isText,
                 hash: update.hash,
+                modifiedAt: update.modifiedAt ?? Date.now(),
             });
         }
 
@@ -4373,6 +4671,7 @@ export class CodexBridgeProvider {
                 entityType: rename.entityType,
                 text: rename.entityType === 'doc',
                 hash: rename.hash,
+                modifiedAt: Date.now(),
             });
         }
 
@@ -4402,6 +4701,7 @@ export class CodexBridgeProvider {
                 entityType: create.entityType,
                 text: create.isText,
                 hash: create.hash,
+                modifiedAt: create.modifiedAt ?? Date.now(),
             });
         }
 
@@ -4441,6 +4741,9 @@ export class CodexBridgeProvider {
             ...plan.renames.flatMap((item) => [item.fromRemotePath, item.toRemotePath]),
         ]) {
             this.forcedLocalPaths.delete(remotePath);
+            this.recentLocalDeletionTimestamps.delete(remotePath);
+            this.recentRemoteDeletionTimestamps.delete(remotePath);
+            this.recentRemoteMutationTimestamps.delete(remotePath);
         }
         this.logAutoSyncDebug('applyProjectSyncPlan wrote updated manifest');
     }
