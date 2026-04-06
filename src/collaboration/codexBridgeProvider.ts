@@ -1526,12 +1526,6 @@ export class CodexBridgeProvider {
             }
             this.scheduleAutoPush();
         };
-        const localWatcher = fs.watch(exportRoot.fsPath, {recursive: true}, (_eventType, changedPath) => {
-            const rawChangedPath = changedPath as string | Buffer | undefined;
-            const nextPath = typeof rawChangedPath === 'string' ? rawChangedPath :
-                Buffer.isBuffer(rawChangedPath) ? rawChangedPath.toString() : '';
-            scheduleLocalPush(nextPath ? vscode.Uri.file(path.join(exportRoot.fsPath, nextPath)) : undefined);
-        });
         const localFileWatcher = vscode.workspace.createFileSystemWatcher(
             new vscode.RelativePattern(exportRoot, '**'),
         );
@@ -1551,7 +1545,6 @@ export class CodexBridgeProvider {
             this.scheduleRemotePull();
         };
         this.autoSyncDisposables.push(
-            new vscode.Disposable(() => localWatcher.close()),
             localFileWatcher,
             localFileWatcher.onDidChange((uri) => scheduleLocalPush(uri, 'change')),
             localFileWatcher.onDidCreate((uri) => scheduleLocalPush(uri, 'create')),
@@ -1567,59 +1560,7 @@ export class CodexBridgeProvider {
         this.pendingAutoPush = true;
         this.logAutoSyncDebug('enableAutoSync: processing initial queue');
         await this.processAutoSyncQueue();
-        this.localMirrorFingerprint = this.captureLocalMirrorFingerprint(exportRoot.fsPath);
-        this.localMirrorPollTask = setInterval(() => {
-            try {
-                const nextFingerprint = this.captureLocalMirrorFingerprint(exportRoot.fsPath);
-                if (nextFingerprint === this.localMirrorFingerprint) {
-                    return;
-                }
-                this.localMirrorFingerprint = nextFingerprint;
-                scheduleLocalPush();
-            } catch {
-                // Ignore transient local filesystem errors while the mirror changes.
-            }
-        }, 1500);
         this.logAutoSyncDebug('enableAutoSync: initial queue finished');
-    }
-
-    private captureLocalMirrorFingerprint(rootPath: string) {
-        if (!fs.existsSync(rootPath)) {
-            return '';
-        }
-
-        const entries: string[] = [];
-        const queue: string[] = [rootPath];
-        while (queue.length > 0) {
-            const nextPath = queue.shift()!;
-            for (const entry of fs.readdirSync(nextPath, {withFileTypes: true})) {
-                const fullPath = path.join(nextPath, entry.name);
-                const relativePath = path.relative(rootPath, fullPath);
-                if (!relativePath) {
-                    continue;
-                }
-                if (
-                    relativePath === OUTPUT_FOLDER_NAME ||
-                    relativePath.startsWith(`${OUTPUT_FOLDER_NAME}${path.sep}`) ||
-                    this.isIgnoredMirrorMetadataPath(relativePath) ||
-                    this.isIgnoredMirrorMetadataPath(entry.name)
-                ) {
-                    continue;
-                }
-                if (entry.isDirectory()) {
-                    entries.push(`d:${relativePath}`);
-                    queue.push(fullPath);
-                    continue;
-                }
-                if (!entry.isFile()) {
-                    continue;
-                }
-                const stat = fs.statSync(fullPath);
-                entries.push(`f:${relativePath}:${stat.size}:${Math.trunc(stat.mtimeMs)}`);
-            }
-        }
-        entries.sort();
-        return entries.join('|');
     }
 
     private isIgnoredRemoteAutoSyncUri(uri: vscode.Uri) {
