@@ -1030,6 +1030,84 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
         }
     }
 
+    private transformAnchorRangeThroughContentChanges(
+        start: number,
+        end: number,
+        contentChanges: readonly vscode.TextDocumentContentChangeEvent[],
+    ) {
+        let nextStart = start;
+        let nextEnd = end;
+        let appliedDelta = 0;
+
+        for (const change of [...contentChanges].sort((left, right) => left.rangeOffset - right.rangeOffset)) {
+            const changeStart = change.rangeOffset + appliedDelta;
+            const changeEnd = changeStart + change.rangeLength;
+            const insertedLength = change.text.length;
+            const delta = insertedLength - change.rangeLength;
+
+            nextStart = this.transformAnchorOffsetThroughChange(nextStart, changeStart, changeEnd, insertedLength, -1);
+            nextEnd = this.transformAnchorOffsetThroughChange(nextEnd, changeStart, changeEnd, insertedLength, 1);
+            if (nextEnd < nextStart) {
+                nextEnd = nextStart;
+            }
+
+            appliedDelta += delta;
+        }
+
+        return {
+            start: nextStart,
+            end: nextEnd,
+        };
+    }
+
+    private transformAnchorOffsetThroughChange(
+        offset: number,
+        changeStart: number,
+        changeEnd: number,
+        insertedLength: number,
+        affinity: -1 | 1,
+    ) {
+        if (offset < changeStart) {
+            return offset;
+        }
+        if (offset > changeEnd) {
+            return offset + insertedLength - (changeEnd - changeStart);
+        }
+        return affinity < 0 ? changeStart : changeStart + insertedLength;
+    }
+
+    private rebaseAnchorSnapshotsFromContentChanges(
+        document: vscode.TextDocument,
+        docId: string,
+        previousText: string,
+        nextText: string,
+        contentChanges: readonly vscode.TextDocumentContentChangeEvent[],
+    ) {
+        for (const comment of this.reviewRecords[docId]?.comments || []) {
+            const baseLocation = this.resolvePreferredAnchorLocationFromText(docId, comment, previousText);
+            if (!baseLocation) {
+                continue;
+            }
+
+            const transformed = this.transformAnchorRangeThroughContentChanges(
+                baseLocation.offset,
+                baseLocation.offset + baseLocation.length,
+                contentChanges,
+            );
+            const nextOffset = Math.max(0, Math.min(transformed.start, nextText.length));
+            const nextEnd = Math.max(nextOffset, Math.min(transformed.end, nextText.length));
+
+            this.updateAnchorSnapshot(docId, comment.op.t, nextText, {
+                offset: nextOffset,
+                length: nextEnd - nextOffset,
+                range: new vscode.Range(
+                    document.positionAt(nextOffset),
+                    document.positionAt(nextEnd),
+                ),
+            });
+        }
+    }
+
     private async resolveDocumentIdentity(document: vscode.TextDocument): Promise<{fileType?: FileType, fileId?: string}> {
         let uri = document.uri;
         if (uri.scheme === 'file') {
@@ -1096,9 +1174,15 @@ export class ReviewPanelProvider implements vscode.TreeDataProvider<ReviewTreeIt
         }
 
         if (previousText !== undefined && previousText !== nextText) {
-            this.rebaseAnchorSnapshotsFromDocumentDiff(event.document, fileId, previousText, nextText);
+            this.rebaseAnchorSnapshotsFromContentChanges(
+                event.document,
+                fileId,
+                previousText,
+                nextText,
+                event.contentChanges,
+            );
         }
-        this.scheduleDecorationRefresh(120);
+        this.scheduleDecorationRefresh(180);
     }
 
     private async resolveDocUri(docId: string) {
