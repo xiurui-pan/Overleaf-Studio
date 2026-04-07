@@ -1097,6 +1097,24 @@ export class CodexBridgeProvider {
         this.setMirrorStatus('ready');
     }
 
+    private hasOnlyStaleMirrorIssues(plan: {
+        updates?: {length: number},
+        creates: {length: number},
+        renames: {length: number},
+        deletes: {length: number},
+        conflicts: {length: number},
+        unsupported: {length: number},
+        stale: {length: number},
+    }) {
+        return (plan.updates?.length ?? 0) === 0 &&
+            plan.creates.length === 0 &&
+            plan.renames.length === 0 &&
+            plan.deletes.length === 0 &&
+            plan.conflicts.length === 0 &&
+            plan.unsupported.length === 0 &&
+            plan.stale.length > 0;
+    }
+
     getMirrorSyncStatusSnapshot(): MirrorSyncStatusSnapshot {
         this.updateMirrorStatusBar();
         return {
@@ -1672,18 +1690,19 @@ export class CodexBridgeProvider {
         this.setMirrorStatus('syncing');
         try {
             while (this.isAutoSyncEnabled() && (this.pendingRemotePull || this.pendingAutoPush)) {
+                if (this.pendingRemotePull) {
+                    this.pendingRemotePull = false;
+                    this.markAutoSyncActivity();
+                    this.logAutoSyncDebug('process queue: pulling remote changes');
+                    await this.pullMirrorFromOverleaf();
+                    continue;
+                }
                 if (this.pendingAutoPush) {
                     this.pendingAutoPush = false;
                     this.markAutoSyncActivity();
                     this.logAutoSyncDebug('process queue: pushing local changes');
                     await this.pushMirrorToOverleaf();
                     continue;
-                }
-                if (this.pendingRemotePull) {
-                    this.pendingRemotePull = false;
-                    this.markAutoSyncActivity();
-                    this.logAutoSyncDebug('process queue: pulling remote changes');
-                    await this.pullMirrorFromOverleaf();
                 }
             }
         } catch (error) {
@@ -4172,6 +4191,13 @@ export class CodexBridgeProvider {
         const blockedMessage = this.getAutoSyncBlockedMessage(blockedPlan);
         this.logAutoSyncDebug(`pushMirrorToOverleaf plan actionable=${actionableCount} blocked=${blockedMessage || 'none'}`);
         if (actionableCount === 0) {
+            if (this.hasOnlyStaleMirrorIssues(blockedPlan)) {
+                this.logAutoSyncDebug('pushMirrorToOverleaf: stale-only block, scheduling remote refresh instead of review warning');
+                this.pendingRemotePull = true;
+                this.rememberAutoSyncWarning(undefined);
+                this.setMirrorStatus('syncing', vscode.l10n.t('Refreshing stale mirror changes from Overleaf.'));
+                return;
+            }
             if (blockedMessage) {
                 // New files and other non-safe edits can trigger several duplicate fs.watch events in a burst.
                 this.muteLocalMirrorEvents();
