@@ -363,6 +363,7 @@ export class CodexBridgeProvider {
     private readonly mirrorSyncPanel: MirrorSyncPanelProvider;
     private readonly mirrorSyncCodeLensProvider: MirrorSyncCodeLensProvider;
     private activeSyncPreviewKey?: string;
+    private cachedProjectExportRoot?: vscode.Uri;
     private autoSyncMode?: MirrorSyncMode;
     private autoSyncDisposables: vscode.Disposable[] = [];
     private mirrorSyncRefreshTask?: Promise<void>;
@@ -424,6 +425,21 @@ export class CodexBridgeProvider {
                 if (document.uri.scheme === 'file') {
                     this.scheduleMirrorSyncPanelRefresh();
                 }
+                if (!this.isAutoSyncEnabled()) {
+                    return;
+                }
+                void (async () => {
+                    if (document.uri.scheme === ROOT_NAME) {
+                        this.scheduleAutoPush(120);
+                        return;
+                    }
+                    if (document.uri.scheme !== 'file') {
+                        return;
+                    }
+                    if (await this.isProjectMirrorDocument(document.uri)) {
+                        this.scheduleAutoPush(120);
+                    }
+                })();
             }),
         );
         void this.ensureBridgeRequestWatcher();
@@ -532,8 +548,22 @@ export class CodexBridgeProvider {
     }
 
     private async getProjectExportRoot() {
+        if (this.cachedProjectExportRoot) {
+            return this.cachedProjectExportRoot;
+        }
         const root = await this.getBridgeProjectRoot();
-        return vscode.Uri.joinPath(root, 'project-export');
+        this.cachedProjectExportRoot = vscode.Uri.joinPath(root, 'project-export');
+        return this.cachedProjectExportRoot;
+    }
+
+    private async isProjectMirrorDocument(uri: vscode.Uri) {
+        if (uri.scheme !== 'file') {
+            return false;
+        }
+        const exportRoot = await this.getProjectExportRoot();
+        const rootPath = path.resolve(exportRoot.fsPath);
+        const candidatePath = path.resolve(uri.fsPath);
+        return candidatePath === rootPath || candidatePath.startsWith(`${rootPath}${path.sep}`);
     }
 
     private async getBridgeRequestUri() {
@@ -1599,7 +1629,7 @@ export class CodexBridgeProvider {
         throw new Error(vscode.l10n.t('Timed out waiting for the mirror auto sync queue to become idle.'));
     }
 
-    private scheduleAutoPush(delayMs: number = 900) {
+    private scheduleAutoPush(delayMs: number = 250) {
         if (!this.isAutoSyncEnabled()) {
             return;
         }
@@ -1615,7 +1645,7 @@ export class CodexBridgeProvider {
         }, delayMs);
     }
 
-    private scheduleRemotePull(delayMs: number = 700) {
+    private scheduleRemotePull(delayMs: number = 300) {
         if (!this.isAutoSyncEnabled()) {
             return;
         }
@@ -1833,6 +1863,13 @@ export class CodexBridgeProvider {
 
     private isTextDocCandidate(remotePath: string, content: Uint8Array) {
         return this.isLikelyText(remotePath, content);
+    }
+
+    private isDefinitelyTextSyncPath(remotePath: string, entityType?: 'doc' | 'file') {
+        if (entityType === 'doc') {
+            return true;
+        }
+        return this.textExtensions.has(path.posix.extname(remotePath).toLowerCase());
     }
 
     private getDirtyOverleafDocuments() {
@@ -2116,7 +2153,7 @@ export class CodexBridgeProvider {
                 files.push({
                     remotePath: this.relativePathToRemotePath(relativePath),
                     content,
-                    isText: this.isTextDocCandidate(relativePath, content),
+                    isText: this.isDefinitelyTextSyncPath(this.relativePathToRemotePath(relativePath)) || this.isTextDocCandidate(relativePath, content),
                     modifiedAt: stat.mtime,
                 });
             }
@@ -4422,7 +4459,7 @@ export class CodexBridgeProvider {
                 continue;
             }
 
-            if (manifestEntry.entityType === 'doc' && !localFile.isText) {
+            if (manifestEntry.entityType === 'doc' && !localFile.isText && !this.isDefinitelyTextSyncPath(manifestEntry.remotePath, manifestEntry.entityType)) {
                 plan.unsupported.push({
                     remotePath: manifestEntry.remotePath,
                     reason: vscode.l10n.t('Binary content cannot be synced as an Overleaf text document.'),
