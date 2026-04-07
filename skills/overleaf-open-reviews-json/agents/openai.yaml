@@ -1,0 +1,3 @@
+display_name: Overleaf Open Reviews JSON
+short_description: Read unresolved Overleaf review threads from the local review JSON export.
+default_prompt: Read the current Overleaf Workshop review JSON and summarize only open review threads with file path, anchor, quoted text, author, time, and messages.
